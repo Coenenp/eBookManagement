@@ -18,6 +18,11 @@ from books.utils.safe_move import NeedsReview, safe_move_book
 from books.utils.safe_move.book import _cover_flag
 from books.utils.safe_move.recovery import _archive_matches, _archive_present, _revert_db
 from books.utils.safe_move.routine import _remove, _sha256
+from books.utils.surname_particles import sort_name
+
+# The moves plan page shows at most this many rows; the exact total is still
+# reported separately (see ``plan_moves``' ``count_total``).
+MOVES_PAGE_LIMIT = 200
 
 # A move in one of these states is still in flight; recover it with
 # ``recover_file_moves --apply`` rather than re-selecting the book.
@@ -181,6 +186,7 @@ def _cover_flags(book):
 
 def plan_moves(
     *,
+    count_total=False,
     limit=50,
     scan_folder=None,
     language=None,
@@ -198,6 +204,12 @@ def plan_moves(
     * ``skipped`` — one entry per book that will not be moved, each with
       ``id`` and ``reason``.
 
+    With ``count_total=False`` (the default) the scan stops as soon as
+    ``limit`` books are planned, so ``skipped`` only holds the books scanned up
+    to that point and the result has no ``total`` key.  With ``count_total=True``
+    every approved book is scanned and the result carries an exact ``total`` of
+    plannable books (``planned`` is still capped at ``limit``).
+
     Target-exists and cover flags are not applied here: those are dry-run
     reporting concerns (:func:`dry_run_report`) and runtime concerns
     (:func:`run_moves` re-checks target-exists; ``safe_move_book`` surfaces
@@ -208,8 +220,9 @@ def plan_moves(
 
     planned = []
     skipped = []
+    total = 0
     for book in qs:
-        if len(planned) >= limit:
+        if not count_total and len(planned) >= limit:
             break
         if not is_renamable(book):
             continue
@@ -221,7 +234,10 @@ def plan_moves(
         if reason:
             skipped.append({"id": book.id, "reason": reason})
         else:
-            planned.append(book)
+            if count_total:
+                total += 1
+            if len(planned) < limit:
+                planned.append(book)
 
     entries = []
     for book in planned:
@@ -242,7 +258,10 @@ def plan_moves(
             }
         )
 
-    return {"planned": entries, "skipped": skipped}
+    result = {"planned": entries, "skipped": skipped}
+    if count_total:
+        result["total"] = total
+    return result
 
 
 def dry_run_report(plan):
@@ -259,6 +278,99 @@ def dry_run_report(plan):
         else:
             planned_out.append(entry)
     return {"planned": planned_out, "skipped": plan["skipped"] + dry_skips}
+
+
+def _display_title_and_author(fm):
+    """Return ``(title, author)`` for a book's ``FinalMetadata``.
+
+    ``title`` is the final title; ``author`` is the ``'Last, First'`` sort name
+    via :func:`books.utils.surname_particles.sort_name`, matching what the plan
+    page shows for its rows.  Pure (no queries) so a whole page of books can be
+    resolved from one bulk ``FinalMetadata`` lookup.
+    """
+    if fm is None:
+        return "", ""
+    return fm.final_title or "", sort_name(fm.final_author or "")
+
+
+def plan_rows(plan, limit=MOVES_PAGE_LIMIT):
+    """One display dict per planned book of a ``plan_moves`` result.
+
+    ``plan`` is the dict ``plan_moves`` returns.  Returns a dict with:
+
+    * ``rows`` — at most ``limit`` dicts, in plan order, each with ``id``,
+      ``title``, ``last_name``, ``first_name``, ``series``, ``series_number``,
+      ``language``, ``format``, ``cover`` (a JPEG data URI thumbnail or None),
+      ``source``, ``folder``, ``filename`` and ``flags`` (the plan's cover
+      flags).
+    * ``total`` — the exact number of planned books (not capped).
+    * ``shown`` — ``len(rows)``.
+    * ``skipped`` — the plan's skipped list, each with ``id``, ``reason``,
+      ``title`` and ``author``.
+    """
+    from books.models import Book
+    from books.services.common import _cover_data_uri, _split_sortname, _target_parts
+    from books.utils.renaming_engine import RenamingEngine
+
+    entries = list(plan.get("planned", []))
+    total = plan.get("total", len(entries))
+    entries = entries[:limit]
+    skipped = list(plan.get("skipped", []))
+
+    book_ids = [e["id"] for e in entries] + [s["id"] for s in skipped]
+    books = {
+        b.id: b
+        for b in Book.objects.select_related("finalmetadata", "scan_folder")
+        .filter(id__in=book_ids)
+    }
+
+    engine = RenamingEngine()
+    rows = []
+    for entry in entries:
+        book = books.get(entry["id"])
+        fm = book.finalmetadata if book is not None else None
+        last_name = ""
+        first_name = ""
+        if book is not None:
+            engine.current_book = book
+            sortname = engine._get_author_sortname() or ""
+            last_name, first_name = _split_sortname(sortname)
+        cover_path = (fm.final_cover_path if fm else None) or ""
+        scan_path = book.scan_folder.path if (book is not None and book.scan_folder) else ""
+        folder, filename = _target_parts(entry.get("target"), scan_path)
+        rows.append(
+            {
+                "id": entry["id"],
+                "title": (fm.final_title if fm else None) or "",
+                "last_name": last_name,
+                "first_name": first_name,
+                "series": (fm.final_series if fm else None) or "",
+                "series_number": (fm.final_series_number if fm else None) or "",
+                "language": entry.get("language") or "",
+                "format": book.file_format if book is not None else "",
+                "cover": _cover_data_uri(cover_path),
+                "source": entry.get("source") or "",
+                "folder": folder,
+                "filename": filename,
+                "flags": list(entry.get("flags") or []),
+            }
+        )
+
+    skipped_out = []
+    for skip in skipped:
+        book = books.get(skip["id"])
+        fm = book.finalmetadata if book is not None else None
+        title, author = _display_title_and_author(fm)
+        skipped_out.append(
+            {"id": skip["id"], "reason": skip["reason"], "title": title, "author": author}
+        )
+
+    return {
+        "rows": rows,
+        "total": total,
+        "shown": len(rows),
+        "skipped": skipped_out,
+    }
 
 
 def run_moves(plan, *, folder_pattern=None, filename_pattern=None, callback=None, stop_check=None):
@@ -406,13 +518,72 @@ def move_status(batch_id=None, limit=50):
     completed_rows = list(
         qs.filter(state__in=completed_states)
         .order_by("-pk")[:limit]
-        .values("id", "book_id", "state", "target_path")
+        .values("id", "book_id", "state", "source_path", "target_path")
     )
 
     return {
         "counts_per_state": counts_per_state,
         "counts_per_batch": counts_per_batch,
         "review_rows": review_rows,
+        "completed_rows": completed_rows,
+    }
+
+
+def status_view_data(batch_id=None, limit=50):
+    """Wrap ``move_status`` into what the moves status page shows.
+
+    Returns a dict with ``counts_per_state`` (mapping of every ``FileMove``
+    state to its row count), ``in_flight`` / ``in_flight_count`` (the rows in an
+    unresolved, recoverable state), ``needs_review_rows`` (``{id, book_id,
+    title, author, flag_codes}``), ``failed_rows`` (``{id, book_id, title,
+    author, error}``) and ``completed_rows`` (``{id, book_id, title, author,
+    source, target}``).  The ``title``/``author`` are resolved with one bulk
+    ``FinalMetadata`` lookup for every referenced book id (not one query per
+    row).  The splitting is done here from ``move_status``'s rows, so the view
+    holds no query logic.
+    """
+    from books.models import FinalMetadata
+
+    status = move_status(batch_id=batch_id, limit=limit)
+    counts_per_state = status["counts_per_state"]
+    in_flight_count = sum(counts_per_state.get(state, 0) for state in UNRESOLVED_STATES)
+
+    needs_review_rows = [
+        {"id": r["id"], "book_id": r["book_id"], "flag_codes": list(r["review_flags"] or [])}
+        for r in status["review_rows"]
+        if r["state"] == FileMove.State.NEEDS_REVIEW
+    ]
+    failed_rows = [
+        {"id": r["id"], "book_id": r["book_id"], "error": r["error"]}
+        for r in status["review_rows"]
+        if r["state"] in (FileMove.State.FAILED, FileMove.State.FAILED_VERIFICATION)
+    ]
+    completed_rows = [
+        {"id": r["id"], "book_id": r["book_id"], "source": r["source_path"], "target": r["target_path"]}
+        for r in status["completed_rows"]
+    ]
+
+    book_ids = [r["book_id"] for r in needs_review_rows + failed_rows + completed_rows]
+    fm_by_book = {
+        fm.book_id: fm for fm in FinalMetadata.objects.filter(book_id__in=book_ids)
+    }
+
+    def _attach(rows):
+        for row in rows:
+            fm = fm_by_book.get(row["book_id"])
+            row["title"], row["author"] = _display_title_and_author(fm)
+        return rows
+
+    needs_review_rows = _attach(needs_review_rows)
+    failed_rows = _attach(failed_rows)
+    completed_rows = _attach(completed_rows)
+
+    return {
+        "counts_per_state": counts_per_state,
+        "in_flight": in_flight_count > 0,
+        "in_flight_count": in_flight_count,
+        "needs_review_rows": needs_review_rows,
+        "failed_rows": failed_rows,
         "completed_rows": completed_rows,
     }
 

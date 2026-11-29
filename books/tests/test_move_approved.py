@@ -153,6 +153,29 @@ class MoveApprovedCommandTests(TestCase):
         self.assertIn(f"{b2.id} |", out)
         self.assertNotIn(f"{b3.id} |", out)
 
+    def test_limit_stops_scanning_before_skipped_books(self):
+        # A and B are plannable; C is skipped and ordered after B. With
+        # --limit 1 the scan must stop after A, so C is never scanned: the
+        # skipped book is not reported and the final skipped count is 0.
+        a, a_path = self._make_book("a.pdf")
+        b, b_path = self._make_book("b.pdf")
+        c, c_path = self._make_book("c.pdf")
+        FileMove.objects.create(
+            book=c,
+            kind=FileMove.Kind.MAIN,
+            db_field=FileMove.DBField.FILE_PATH,
+            source_path=c.file_path,
+            target_path=str(Path(self.temp_dir) / "elsewhere" / "c.pdf"),
+            state=FileMove.State.PLANNED,
+        )
+        out = self._run(limit=1, folder_pattern="Approved", filename_pattern="${title}.${ext}")
+        a_target = str(Path(self.temp_dir) / "Approved" / "a.pdf")
+        self.assertEqual(
+            out,
+            f"{a.id} | en | {a_path} -> {a_target}\n"
+            f"planned 1, skipped 0\n",
+        )
+
     def test_ordering_known_language_before_und_and_empty(self):
         known, _ = self._make_book("known.pdf", language="en")
         und, _ = self._make_book("und.pdf", language="und")

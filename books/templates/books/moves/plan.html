@@ -1,0 +1,111 @@
+{% extends 'books/base.html' %}
+{% load static %}
+
+{% block title %}Moves - Ebook Library Manager{% endblock %}
+
+{% block extra_css %}
+<link rel="stylesheet" href="{% static 'book/css/unified-tables.css' %}">
+{% endblock %}
+
+{% block content %}
+<div class="unified-table-container">
+    <div class="unified-table-header">
+        <div>
+            <h2 class="unified-table-title">
+                <i class="fas fa-truck"></i>
+                Moves
+            </h2>
+            <p class="unified-table-subtitle">
+                {{ total }} books will be moved
+            </p>
+            {% if shown < total %}
+            <p class="unified-table-subtitle">
+                showing the first {{ shown }}
+            </p>
+            {% endif %}
+        </div>
+        <div class="unified-table-actions">
+            <a href="{% url 'books:moves_status' %}">Move status</a>
+        </div>
+    </div>
+
+    <div class="table-responsive">
+        <table class="table unified-table table-striped table-hover">
+            <thead>
+                <tr>
+                    <th>Cover</th>
+                    <th>Title</th>
+                    <th>Author</th>
+                    <th>Series</th>
+                    <th>Number</th>
+                    <th>Source</th>
+                    <th>Folder</th>
+                    <th>File name</th>
+                    <th>Flags</th>
+                </tr>
+            </thead>
+            <tbody>
+                {% for row in rows %}
+                <tr>
+                    <td data-label="Cover">
+                        {% if row.cover %}
+                        <img src="{{ row.cover }}" alt="cover" width="50">
+                        {% else %}
+                        <span class="text-muted">no cover</span>
+                        {% endif %}
+                    </td>
+                    <td class="item-name" data-label="Title">{{ row.title }}</td>
+                    <td data-label="Author">{{ row.last_name }}{% if row.first_name %}, {{ row.first_name }}{% endif %}</td>
+                    <td data-label="Series">{{ row.series }}</td>
+                    <td data-label="Number">{{ row.series_number }}</td>
+                    <td data-label="Source">{{ row.source }}</td>
+                    <td data-label="Folder">{{ row.folder }}</td>
+                    <td data-label="File name">{{ row.filename }}</td>
+                    <td data-label="Flags">
+                        {% for flag in row.flags %}
+                        <span class="badge bg-danger">{{ flag }}</span>
+                        {% endfor %}
+                    </td>
+                </tr>
+                {% empty %}
+                <tr>
+                    <td colspan="9" class="table-empty">
+                        <i class="fas fa-truck"></i>
+                        <h5>No Moves</h5>
+                        <p>No approved books are ready to move.</p>
+                    </td>
+                </tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    </div>
+
+    <h3>Skipped</h3>
+    <div class="table-responsive">
+        <table class="table unified-table table-striped table-hover">
+            <thead>
+                <tr>
+                    <th>Book</th>
+                    <th>Title</th>
+                    <th>Author</th>
+                    <th>Reason</th>
+                </tr>
+            </thead>
+            <tbody>
+                {% for skip in skipped %}
+                <tr>
+                    <td data-label="Book">{{ skip.id }}</td>
+                    <td data-label="Title">{{ skip.title }}</td>
+                    <td data-label="Author">{{ skip.author }}</td>
+                    <td data-label="Reason">{{ skip.reason }}</td>
+                </tr>
+                {% empty %}
+                <tr>
+                    <td colspan="4" class="table-empty">No skipped books.</td>
+                </tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    </div>
+</div>
+{% endblock %}
