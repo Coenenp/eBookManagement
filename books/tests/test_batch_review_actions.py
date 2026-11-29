@@ -19,6 +19,7 @@ from django.test import TestCase
 
 from books.services.batches import (
     HOLD_REASON_CODES,
+    add_holds,
     apply_batch,
     apply_reviewed,
     batch_rows,
@@ -200,7 +201,9 @@ class BatchSummaryTests(_BatchBase):
         reject_books(str(mpath), b1.id, "bad cover")
 
         s = batch_summary(mpath)
-        self.assertEqual(s, {"approve": 1, "hold": 1, "not_approved": 0, "total": 2})
+        self.assertEqual(
+            s, {"approve": 1, "hold": 1, "blocked": 0, "not_approved": 0, "total": 2}
+        )
 
     def test_summary_applied(self):
         b1 = self._make_book("sh1", "Sum Hold", "Jane Doe")
@@ -341,3 +344,136 @@ class HoldReasonCodesTests(_BatchBase):
             HOLD_REASON_CODES,
             ("cover", "title", "author", "series", "language", "duplicate", "other"),
         )
+
+
+class HeldIdsTests(_BatchBase):
+    """held_ids: a manifest id is held when it is in the manifest excluded map
+    OR in the shared rejected_ids.txt (limited to this manifest's ids)."""
+
+    def _hold_only_in_file(self, book_id, reason="held"):
+        # Write to rejected_ids.txt only, leaving the manifest excluded map
+        # untouched, so the id is held only through the shared holds file.
+        add_holds([book_id], self.manifest_dir, reason)
+
+    def test_holds_file_id_is_held_and_counted(self):
+        # (a) an id only in rejected_ids.txt is held in batch_rows and counted
+        # in batch_summary hold.
+        b1 = self._make_book("hf1", "Held File One", "Jane Doe")
+        b2 = self._make_book("hf2", "Held File Two", "John Smith")
+        mpath, _ = self._prepare()
+        self._hold_only_in_file(b1.id)
+
+        rows = batch_rows(mpath)
+        by_id = {r["id"]: r for r in rows}
+        self.assertTrue(by_id[b1.id]["held"])
+        self.assertEqual(by_id[b1.id]["state"], "held")
+        self.assertFalse(by_id[b2.id]["held"])
+
+        s = batch_summary(mpath)
+        self.assertEqual(s["hold"], 1)
+        self.assertEqual(s["approve"], 1)
+
+    def test_apply_reviewed_does_not_approve_holds_file_id(self):
+        # (b) apply_reviewed does not approve it; the approved count equals the
+        # typed count; the id then appears in the excluded map with 'held'.
+        b1 = self._make_book("hb1", "Held Apply One", "Jane Doe")
+        b2 = self._make_book("hb2", "Held Apply Two", "John Smith")
+        self._make_book("hb3", "Held Apply Three", "Mary Jane")
+        self._make_book("hb4", "Held Apply Four", "Sam Smith")
+        mpath, _ = self._prepare()
+        self._hold_only_in_file(b1.id)
+
+        result = apply_reviewed(str(mpath), 3)
+        self.assertNotIn("refusal", result)
+        self.assertEqual(result["approved_count"], 3)
+        b1.finalmetadata.refresh_from_db()
+        b2.finalmetadata.refresh_from_db()
+        self.assertFalse(b1.finalmetadata.is_reviewed)
+        self.assertTrue(b2.finalmetadata.is_reviewed)
+        data = json.loads(mpath.read_text())
+        self.assertEqual(data["excluded"][str(b1.id)], "held")
+
+    def test_valve_counts_holds_file_ids(self):
+        # (c) the 30% valve counts holds-file-only ids.
+        self._make_book("vc1", "Valve C1", "Jane Doe")
+        self._make_book("vc2", "Valve C2", "John Smith")
+        self._make_book("vc3", "Valve C3", "Mary Jane")
+        self._make_book("vc4", "Valve C4", "Sam Smith")
+        mpath, _ = self._prepare()
+        data = json.loads(mpath.read_text())
+        b1, b2 = data["ids"][0], data["ids"][1]
+        self._hold_only_in_file(b1)
+        self._hold_only_in_file(b2)
+
+        result = apply_reviewed(str(mpath), 2)
+        self.assertEqual(
+            result, {"refusal": "refusing: 50.0% of manifest ids excluded (limit 30%)"}
+        )
+
+    def test_cross_batch_held_book_not_approved(self):
+        # (d) two prepared batches with the same books: a book held in batch 1
+        # (via reject_books) is not approved when batch 2 is applied.
+        b1 = self._make_book("cb1", "Cross Batch One", "Jane Doe")
+        b2 = self._make_book("cb2", "Cross Batch Two", "John Smith")
+        self._make_book("cb3", "Cross Batch Three", "Mary Jane")
+        self._make_book("cb4", "Cross Batch Four", "Sam Smith")
+        mpath1, _ = self._prepare()
+        mpath2, _ = self._prepare()
+        reject_books(str(mpath1), b1.id, "bad cover")
+
+        result = apply_reviewed(str(mpath2), 3)
+        self.assertNotIn("refusal", result)
+        self.assertEqual(result["approved_count"], 3)
+        b1.finalmetadata.refresh_from_db()
+        b2.finalmetadata.refresh_from_db()
+        self.assertFalse(b1.finalmetadata.is_reviewed)
+        self.assertTrue(b2.finalmetadata.is_reviewed)
+
+
+class BlockedStateTests(_BatchBase):
+    """A pending book whose current criteria flag is not None is 'blocked'."""
+
+    def test_pending_book_with_flag_is_blocked(self):
+        b1 = self._make_book("bl1", "Blocked One", "Jane Doe")
+        b2 = self._make_book("bl2", "Blocked Two", "John Smith")
+        mpath, _ = self._prepare()
+        b1.finalmetadata.final_title_confidence = 0.5
+        b1.finalmetadata.save(update_fields=["final_title_confidence"])
+
+        rows = batch_rows(mpath)
+        by_id = {r["id"]: r for r in rows}
+        self.assertEqual(by_id[b1.id]["state"], "blocked")
+        self.assertEqual(by_id[b1.id]["flag"], "title confidence")
+        self.assertEqual(by_id[b2.id]["state"], "pending")
+
+        s = batch_summary(mpath)
+        self.assertEqual(s["approve"], 1)
+        self.assertEqual(s["blocked"], 1)
+        self.assertEqual(s["hold"], 0)
+
+    def test_apply_right_count_approves_pending_and_skips_blocked(self):
+        b1 = self._make_book("bs1", "Blocked Skip", "Jane Doe")
+        b2 = self._make_book("bs2", "Pending Apply", "John Smith")
+        mpath, _ = self._prepare()
+        b1.finalmetadata.final_title_confidence = 0.5
+        b1.finalmetadata.save(update_fields=["final_title_confidence"])
+
+        result = apply_reviewed(str(mpath), 1)
+        self.assertNotIn("refusal", result)
+        self.assertEqual(result["approved_count"], 1)
+        b1.finalmetadata.refresh_from_db()
+        b2.finalmetadata.refresh_from_db()
+        self.assertFalse(b1.finalmetadata.is_reviewed)
+        self.assertTrue(b2.finalmetadata.is_reviewed)
+        data = json.loads(mpath.read_text())
+        self.assertEqual(data["skipped"][str(b1.id)], "title confidence")
+
+    def test_typed_count_including_blocked_refused(self):
+        b1 = self._make_book("bt1", "Blocked Typed", "Jane Doe")
+        b2 = self._make_book("bt2", "Pending Typed", "John Smith")
+        mpath, _ = self._prepare()
+        b1.finalmetadata.final_title_confidence = 0.5
+        b1.finalmetadata.save(update_fields=["final_title_confidence"])
+
+        result = apply_reviewed(str(mpath), 2)
+        self.assertEqual(result, {"refusal": "refusing: typed 2, batch approves 1"})

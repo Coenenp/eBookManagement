@@ -400,6 +400,25 @@ def add_holds(ids, manifest_dir, reason):
             fh.write(f"{rid}\t{reason}\n")
 
 
+def held_ids(manifest_path):
+    """The set of manifest ids that are held.
+
+    A manifest id is held when it is named in the manifest's own ``excluded``
+    map or in the shared ``rejected_ids.txt`` (the holds file), limited to the
+    ids of this manifest: the holds file is shared across batches and may name
+    other batches' books, which must not count here.  ``batch_rows``,
+    ``batch_summary`` and ``apply_reviewed`` all decide what is held through
+    this one function.
+    """
+    manifest_path = Path(manifest_path)
+    data = json.loads(manifest_path.read_text())
+    ids = set(data.get("ids", []))
+    excluded = data.get("excluded", {})
+    excluded_ids = {int(k) for k in excluded if str(k).isdigit()}
+    holds = read_holds(manifest_path.parent)
+    return (excluded_ids | holds) & ids
+
+
 def _parse_exclude_ids(raw):
     """Parse the ``--exclude-ids`` value.
 
@@ -744,6 +763,7 @@ def batch_rows(manifest_path, targets=None, ctx=None):
 
     holds = read_holds(manifest_dir)
     holds_reasons = _read_holds_reasons(manifest_dir)
+    held_set = held_ids(manifest_path)
 
     if ctx is None:
         ctx = _build_context()
@@ -792,7 +812,7 @@ def batch_rows(manifest_path, targets=None, ctx=None):
         folder, filename = _target_parts(target, scan_path)
         cover_uri = _cover_data_uri(cover_path)
 
-        held = (str(bid) in excluded) or (bid in holds)
+        held = bid in held_set
         hold_reason = None
         if str(bid) in excluded:
             hold_reason = excluded[str(bid)]
@@ -816,7 +836,12 @@ def batch_rows(manifest_path, targets=None, ctx=None):
                 skip_reason = skipped.get(str(bid), "")
         else:
             flag = _exclusion(book, fm, ctx) if book is not None else "no final metadata"
-            state = "held" if held else "pending"
+            if held:
+                state = "held"
+            elif flag is not None:
+                state = "blocked"
+            else:
+                state = "pending"
             skip_reason = None
 
         rows.append(
@@ -1124,30 +1149,35 @@ def list_batches(manifest_dir=None):
     return batches
 
 
-def batch_summary(manifest_path):
-    """Count ``approve`` / ``hold`` / ``not_approved`` / ``total`` for a manifest.
+def batch_summary(manifest_path, rows=None):
+    """Count ``approve`` / ``hold`` / ``blocked`` / ``not_approved`` / ``total``.
 
     Reads the same manifest and holds-file data ``batch_rows`` uses, so the
     counter always agrees with the per-book ``state`` shown on the page.  For
-    an applied manifest ``approve`` is the number of applied ids.
+    an applied manifest ``approve`` is the number of applied ids.  ``rows``,
+    when the caller already built them (the review view), avoids rebuilding the
+    library context and re-running the criteria; otherwise they are built here.
     """
     manifest_path = Path(manifest_path)
     data = json.loads(manifest_path.read_text())
     ids = data.get("ids", [])
     total = len(ids)
-    excluded = data.get("excluded", {})
-    holds = read_holds(manifest_path.parent)
-    held_ids = {int(k) for k in excluded if str(k).isdigit()} | holds
-    hold = sum(1 for i in ids if i in held_ids)
+    held = held_ids(manifest_path)
+    hold = sum(1 for i in ids if i in held)
     if data.get("status") == "applied":
         approve = len(data.get("applied_ids", []))
         not_approved = total - approve - hold
+        blocked = 0
     else:
-        approve = total - hold
+        if rows is None:
+            rows = batch_rows(manifest_path)
+        approve = sum(1 for r in rows if r["state"] == "pending")
+        blocked = sum(1 for r in rows if r["state"] == "blocked")
         not_approved = 0
     return {
         "approve": approve,
         "hold": hold,
+        "blocked": blocked,
         "not_approved": not_approved,
         "total": total,
     }
@@ -1204,10 +1234,17 @@ def apply_reviewed(manifest_path, typed_count):
         }
     data = json.loads(Path(manifest_path).read_text())
     confirm = len(data.get("ids", []))
+    # Ids held only through the shared holds file (not this manifest's own
+    # ``excluded`` map) must be passed as ``exclude_ids`` so ``apply_batch``
+    # skips them with reason 'held'; ids already in the excluded map are
+    # skipped by ``apply_batch`` itself.  The existing confirm and 30% valve
+    # refusals stay in force.
+    excluded_map_ids = {int(k) for k in data.get("excluded", {}) if str(k).isdigit()}
+    holds_only = sorted(held_ids(manifest_path) - excluded_map_ids)
     return apply_batch(
         manifest_path=manifest_path,
         confirm=confirm,
-        exclude_ids=None,
-        exclude_reason="review",
+        exclude_ids=holds_only,
+        exclude_reason="held",
         allow_high_exclusion=False,
     )
