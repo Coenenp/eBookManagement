@@ -1117,7 +1117,6 @@ def list_batches(manifest_dir=None):
     manifest_dir = Path(manifest_dir) if manifest_dir else DEFAULT_MANIFEST_DIR
     if not manifest_dir.exists():
         return []
-    held = read_holds(manifest_dir)
     batches = []
     for path in manifest_dir.glob("*.json"):
         try:
@@ -1128,13 +1127,7 @@ def list_batches(manifest_dir=None):
         if not batch_id:
             continue
         ids = data.get("ids", [])
-        excluded = data.get("excluded", {})
-        held_ids = set()
-        for key in excluded:
-            if str(key).isdigit():
-                held_ids.add(int(key))
-        held_ids |= held
-        held_count = sum(1 for i in ids if i in held_ids)
+        held_count = sum(1 for i in ids if i in held_ids(path))
         batches.append(
             {
                 "batch_id": batch_id,
