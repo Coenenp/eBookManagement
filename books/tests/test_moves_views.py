@@ -73,6 +73,15 @@ class MovesPlanViewTests(_MovesViewBase):
         self.assertIn("Doe, Jane - Alpha.pdf", content)
         self.assertIn("cover-missing", content)
         self.assertIn("unresolved planned (recover_file_moves --apply)", content)
+        self.assertIn("Skipped Book", content)  # skipped book title
+        self.assertIn("Smith, John", content)  # skipped book author
+
+    def test_plan_page_calls_plan_moves_with_count_total_and_page_limit(self):
+        empty = {"planned": [], "skipped": [], "total": 0}
+        with mock.patch("books.views.moves.plan_moves", return_value=empty) as pm:
+            resp = self.client.get(self._plan_url())
+        self.assertEqual(resp.status_code, 200)
+        pm.assert_called_once_with(limit=200, count_total=True)
 
     def test_plan_page_caps_rows_but_counts_total(self):
         self._make_book("b1.pdf", title="aa", author="Jane Doe")
@@ -127,6 +136,24 @@ class MovesStatusViewTests(_MovesViewBase):
 
         self.assertNotIn("moves are in flight", content)
         self.assertNotIn('<meta http-equiv="refresh"', content)
+
+    def test_status_page_shows_title_and_author(self):
+        nr, _ = self._make_book("nr.pdf", title="Need Review", author="Jane Doe")
+        fl, _ = self._make_book("fl.pdf", title="Failed Book", author="John Smith")
+        cp, _ = self._make_book("cp.pdf", title="Completed Book", author="Jane Doe")
+        self._row(nr, FileMove.State.NEEDS_REVIEW, review_flags=["cover-missing"])
+        self._row(fl, FileMove.State.FAILED, error="boom")
+        self._row(cp, FileMove.State.PURGED)
+
+        resp = self.client.get(self._status_url())
+        self.assertEqual(resp.status_code, 200)
+        content = resp.content.decode()
+
+        self.assertIn("Need Review", content)
+        self.assertIn("Doe, Jane", content)
+        self.assertIn("Failed Book", content)
+        self.assertIn("Smith, John", content)
+        self.assertIn("Completed Book", content)
 
 
 class MovesViewMethodAndAuthTests(_MovesViewBase):

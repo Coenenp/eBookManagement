@@ -86,6 +86,8 @@
             <thead>
                 <tr>
                     <th>Book</th>
+                    <th>Title</th>
+                    <th>Author</th>
                     <th>Reason</th>
                 </tr>
             </thead>
@@ -93,11 +95,13 @@
                 {% for skip in skipped %}
                 <tr>
                     <td data-label="Book">{{ skip.id }}</td>
+                    <td data-label="Title">{{ skip.title }}</td>
+                    <td data-label="Author">{{ skip.author }}</td>
                     <td data-label="Reason">{{ skip.reason }}</td>
                 </tr>
                 {% empty %}
                 <tr>
-                    <td colspan="2" class="table-empty">No skipped books.</td>
+                    <td colspan="4" class="table-empty">No skipped books.</td>
                 </tr>
                 {% endfor %}
             </tbody>
