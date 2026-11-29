@@ -22,6 +22,7 @@ from pathlib import Path
 
 from django.utils import timezone
 
+from books.services.common import _cover_data_uri, _split_sortname, _target_parts
 from books.utils.cover_cache import CoverCache
 from books.utils.name_match import name_agrees
 
@@ -605,26 +606,6 @@ def _planned_target(book):
         return f"planner error: {type(exc).__name__}: {exc}"
 
 
-def _target_parts(target, scan_path):
-    """Split a planned target into ``(folder, file name)``.
-
-    ``folder`` is the directory part without the scan-folder prefix (so it
-    starts with the language folder); ``file name`` is the base name.
-    """
-    if not target:
-        return "", ""
-    t = Path(target)
-    filename = t.name
-    folder = str(t.parent)
-    if scan_path:
-        scan = str(Path(scan_path)).rstrip("/\\")
-        if folder == scan:
-            folder = ""
-        elif folder.startswith(scan + "/") or folder.startswith(scan + "\\"):
-            folder = folder[len(scan) + 1 :]
-    return folder, filename
-
-
 def _write_contact_sheets(selected, ctx, manifest_dir, batch_id):
     """Write contact sheets for every id of the batch, 50 covers per sheet.
 
@@ -691,24 +672,6 @@ def _path_tail(source_path):
     """The last two path components (folder and file name) for display."""
     parts = [p for p in re.split(r"[\\/]+", source_path or "") if p]
     return " / ".join(parts[-2:])
-
-
-def _cover_data_uri(cover_path):
-    """A JPEG data URI thumbnail (max 150x225 px), or None when unreadable."""
-    import base64
-    import io
-
-    from PIL import Image
-
-    resolved = CoverCache.resolve_path(cover_path)
-    try:
-        im = Image.open(resolved).convert("RGB")
-        im.thumbnail((150, 225))
-        buf = io.BytesIO()
-        im.save(buf, format="JPEG")
-        return "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
-    except Exception:
-        return None
 
 
 def _read_holds_reasons(manifest_dir):
@@ -790,12 +753,7 @@ def batch_rows(manifest_path, targets=None, ctx=None):
         if book is not None:
             engine.current_book = book
             sortname = engine._get_author_sortname() or ""
-            if "," in sortname:
-                last_name, first_name = sortname.split(",", 1)
-            else:
-                last_name = sortname
-            last_name = (last_name or "").strip()
-            first_name = (first_name or "").strip()
+            last_name, first_name = _split_sortname(sortname)
 
         source, fmt = ctx["primary_file"].get(bid, ("", ""))
         tier = (
