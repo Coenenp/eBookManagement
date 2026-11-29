@@ -1,0 +1,100 @@
+{% extends 'books/base.html' %}
+{% load static %}
+
+{% block title %}Move Status - Ebook Library Manager{% endblock %}
+
+{% block extra_css %}
+<link rel="stylesheet" href="{% static 'book/css/unified-tables.css' %}">
+{% if in_flight %}<meta http-equiv="refresh" content="10">{% endif %}
+{% endblock %}
+
+{% block content %}
+<div class="unified-table-container">
+    <div class="unified-table-header">
+        <div>
+            <h2 class="unified-table-title">
+                <i class="fas fa-truck"></i>
+                Move Status
+            </h2>
+        </div>
+        <div class="unified-table-actions">
+            <a href="{% url 'books:moves_plan' %}">Move plan</a>
+        </div>
+    </div>
+
+    {% if in_flight %}
+    <div class="alert alert-warning">
+        {{ in_flight_count }} moves are in flight. Recover them with: python manage.py recover_file_moves --apply
+    </div>
+    {% endif %}
+
+    <h3>Counts</h3>
+    <table class="table unified-table table-striped table-hover">
+        <thead>
+            <tr><th>State</th><th>Count</th></tr>
+        </thead>
+        <tbody>
+            {% for state, count in counts_per_state.items %}
+            <tr>
+                <td data-label="State">{{ state }}</td>
+                <td data-label="Count">{{ count }}</td>
+            </tr>
+            {% empty %}
+            <tr><td colspan="2" class="table-empty">No moves recorded.</td></tr>
+            {% endfor %}
+        </tbody>
+    </table>
+
+    <h3>Needs review</h3>
+    <table class="table unified-table table-striped table-hover">
+        <thead>
+            <tr><th>Book</th><th>Flag codes</th></tr>
+        </thead>
+        <tbody>
+            {% for row in needs_review_rows %}
+            <tr>
+                <td data-label="Book">{{ row.book_id }}</td>
+                <td data-label="Flag codes">{{ row.flag_codes|join:", " }}</td>
+            </tr>
+            {% empty %}
+            <tr><td colspan="2" class="table-empty">Nothing needs review.</td></tr>
+            {% endfor %}
+        </tbody>
+    </table>
+
+    <h3>Failed</h3>
+    <table class="table unified-table table-striped table-hover">
+        <thead>
+            <tr><th>Book</th><th>Error</th></tr>
+        </thead>
+        <tbody>
+            {% for row in failed_rows %}
+            <tr>
+                <td data-label="Book">{{ row.book_id }}</td>
+                <td data-label="Error">{{ row.error }}</td>
+            </tr>
+            {% empty %}
+            <tr><td colspan="2" class="table-empty">No failed moves.</td></tr>
+            {% endfor %}
+        </tbody>
+    </table>
+
+    <h3>Latest completed moves</h3>
+    <table class="table unified-table table-striped table-hover">
+        <thead>
+            <tr><th>Book</th><th>Source</th><th>Target</th></tr>
+        </thead>
+        <tbody>
+            {% for row in completed_rows %}
+            <tr>
+                <td data-label="Book">{{ row.book_id }}</td>
+                <td data-label="Source">{{ row.source }}</td>
+                <td data-label="Target">{{ row.target }}</td>
+            </tr>
+            {% empty %}
+            <tr><td colspan="3" class="table-empty">No completed moves.</td></tr>
+            {% endfor %}
+        </tbody>
+    </table>
+</div>
+{% endblock %}

@@ -19,6 +19,7 @@ from .views import ajax as ajax_views
 from .views import ajax_cover as ajax_cover_views
 from .views import author_management as author_management_views
 from .views import batches as batches_views
+from .views import moves as moves_views
 from .views import scanning as scanning_views
 from .views import sections as sections_views
 from .views import wizard as wizard_views
@@ -141,6 +142,9 @@ urlpatterns = [
     path("batches/<str:batch_id>/hold/", batches_views.BatchHoldView.as_view(), name="batch_hold"),
     path("batches/<str:batch_id>/unhold/", batches_views.BatchUnholdView.as_view(), name="batch_unhold"),
     path("batches/<str:batch_id>/apply/", batches_views.BatchApplyView.as_view(), name="batch_apply"),
+    # Moves (read only)
+    path("moves/", moves_views.MovesPlanView.as_view(), name="moves_plan"),
+    path("moves/status/", moves_views.MovesStatusView.as_view(), name="moves_status"),
     # Scanning
     path("trigger_scan/", views.TriggerScanView.as_view(), name="trigger_scan"),
     path("scan_status/", views.ScanStatusView.as_view(), name="scan_status"),
