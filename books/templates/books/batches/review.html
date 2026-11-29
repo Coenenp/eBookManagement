@@ -26,10 +26,10 @@
             {% else %}
             <p class="unified-table-subtitle">
                 Status: prepared
-                &middot; approve {{ approve }}, hold {{ hold }}
+                &middot; approve {{ approve }}, hold {{ hold }}, skipped {{ skipped }}
             </p>
             <p class="unified-table-subtitle">
-                {{ approve }} books will be approved, {{ hold }} held. Nothing is approved until you apply.
+                {{ approve }} books will be approved, {{ hold }} held, {{ skipped }} will be skipped. Nothing is approved until you apply.
             </p>
             {% endif %}
         </div>
@@ -100,10 +100,12 @@
                         {% else %}
                             {% if row.state == 'held' %}
                             <span class="badge bg-warning text-dark">Held: {{ row.hold_reason }}</span>
+                            {% elif row.state == 'blocked' %}
+                            <span class="badge bg-danger">Will be skipped: {{ row.flag }}</span>
                             {% else %}
                             <span class="badge bg-success">Approved when applied</span>
                             {% endif %}
-                            {% if row.flag %}
+                            {% if row.flag and row.state != 'blocked' %}
                             <span class="badge bg-danger">{{ row.flag }}</span>
                             {% endif %}
                         {% endif %}

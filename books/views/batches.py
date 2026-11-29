@@ -81,7 +81,7 @@ class BatchReviewView(LoginRequiredMixin, View):
         batch_id, manifest_path = _resolve_manifest(batch_id)
         data = json.loads(manifest_path.read_text())
         rows = batch_rows(manifest_path)
-        summary = batch_summary(manifest_path)
+        summary = batch_summary(manifest_path, rows=rows)
 
         context = {
             "page_title": f"Batch {batch_id}",
@@ -91,6 +91,7 @@ class BatchReviewView(LoginRequiredMixin, View):
             "approve": summary["approve"],
             "hold": summary["hold"],
             "not_approved": summary["not_approved"],
+            "skipped": summary["blocked"],
             "rows": rows,
             "hold_reason_codes": HOLD_REASON_CODES,
         }

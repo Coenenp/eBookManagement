@@ -26,6 +26,18 @@ from books.services.batches import (
 from books.tests.test_helpers import create_test_book_with_file, create_test_scan_folder
 
 
+def _forms_for_book(content, book_id, url_suffix):
+    """Count forms whose hidden book_id equals ``book_id`` and whose action
+    URL ends with ``url_suffix`` (e.g. ``/unhold/`` or ``/hold/``)."""
+    count = 0
+    for action, body in re.findall(
+        r'<form\b[^>]*action="([^"]+)"[^>]*>(.*?)</form>', content, re.DOTALL
+    ):
+        if action.endswith(url_suffix) and f'name="book_id" value="{book_id}"' in body:
+            count += 1
+    return count
+
+
 class _BatchViewBase(TestCase):
     def setUp(self):
         self.temp_dir = tempfile.mkdtemp()
@@ -243,6 +255,7 @@ class ReviewPageContentTests(_BatchViewBase):
 
     def test_prepared_held_book_has_unhold_not_hold_form(self):
         b1 = self._make_book("ph1", "Page Hold", "Jane Doe")
+        self._make_book("ph2", "Page Hold Two", "John Smith")
         _mpath, manifest = self._prepare()
         self.client.post(
             f"/batches/{manifest['batch_id']}/hold/",
@@ -251,6 +264,49 @@ class ReviewPageContentTests(_BatchViewBase):
 
         content = self._review(manifest["batch_id"]).content.decode()
         self.assertIn("Held: cover", content)
+        # The held book's row has the unhold form and no hold form.
+        self.assertEqual(_forms_for_book(content, b1.id, "/unhold/"), 1)
+        self.assertEqual(_forms_for_book(content, b1.id, "/hold/"), 0)
+
+    def test_prepared_blocked_row_shows_skipped_badge(self):
+        b1 = self._make_book("blk1", "Blocked Page", "Jane Doe")
+        self._make_book("blk2", "Pending Page", "John Smith")
+        _mpath, manifest = self._prepare()
+        b1.finalmetadata.final_title_confidence = 0.5
+        b1.finalmetadata.save(update_fields=["final_title_confidence"])
+
+        content = self._review(manifest["batch_id"]).content.decode()
+        self.assertIn("Will be skipped: title confidence", content)
+        # The blocked book has no green 'Approved when applied' badge; only the
+        # pending book does.
+        self.assertEqual(content.count("Approved when applied"), 1)
+        self.assertIn("approve 1, hold 0, skipped 1", content)
+        self.assertIn(
+            "1 books will be approved, 0 held, 1 will be skipped", content
+        )
+
+    def test_cross_batch_held_book_shows_held_and_not_approved(self):
+        b1 = self._make_book("cbv1", "Cross View One", "Jane Doe")
+        b2 = self._make_book("cbv2", "Cross View Two", "John Smith")
+        self._make_book("cbv3", "Cross View Three", "Mary Jane")
+        self._make_book("cbv4", "Cross View Four", "Sam Smith")
+        mpath1, manifest1 = self._prepare()
+        _mpath2, manifest2 = self._prepare()
+        reject_books(str(mpath1), b1.id, "bad cover")
+
+        # Batch 2's page shows the book held in batch 1 as held.
+        content = self._review(manifest2["batch_id"]).content.decode()
+        self.assertIn("Held: bad cover", content)
+
+        # Applying batch 2 through the view leaves it unapproved.
+        resp = self.client.post(
+            f"/batches/{manifest2['batch_id']}/apply/", {"count": "3"}
+        )
+        self.assertEqual(resp.status_code, 302)
+        b1.finalmetadata.refresh_from_db()
+        b2.finalmetadata.refresh_from_db()
+        self.assertFalse(b1.finalmetadata.is_reviewed)
+        self.assertTrue(b2.finalmetadata.is_reviewed)
 
     def test_applied_page_shows_states_and_no_forms(self):
         b1 = self._make_book("ap1", "Applied One", "Jane Doe")
