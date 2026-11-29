@@ -10,7 +10,7 @@ from django.contrib.auth.mixins import LoginRequiredMixin
 from django.shortcuts import render
 from django.views.generic import View
 
-from books.services.moves import plan_moves, plan_rows, status_view_data
+from books.services.moves import MOVES_PAGE_LIMIT, plan_moves, plan_rows, status_view_data
 
 
 class MovesPlanView(LoginRequiredMixin, View):
@@ -18,8 +18,8 @@ class MovesPlanView(LoginRequiredMixin, View):
     http_method_names = ["get"]  # GET only; anything else is 405.
 
     def get(self, request):
-        plan = plan_moves(limit=200)
-        data = plan_rows(plan, limit=200)
+        plan = plan_moves(limit=MOVES_PAGE_LIMIT, count_total=True)
+        data = plan_rows(plan, limit=MOVES_PAGE_LIMIT)
         context = {
             "page_title": "Moves",
             "total": data["total"],

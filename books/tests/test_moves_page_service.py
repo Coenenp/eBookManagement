@@ -72,7 +72,7 @@ class PlanRowsTests(MovesFixtureMixin, TestCase):
         self.assertEqual([r["id"] for r in data["rows"]], [b1.id, b2.id])
 
     def test_plan_rows_skipped_with_reason(self):
-        book, _ = self._make_book("skip.pdf", title="Skipped")
+        book, _ = self._make_book("skip.pdf", title="Skipped", author="John Smith")
         FileMove.objects.create(
             book=book,
             kind=FileMove.Kind.MAIN,
@@ -87,8 +87,49 @@ class PlanRowsTests(MovesFixtureMixin, TestCase):
         self.assertEqual(data["total"], 0)
         self.assertEqual(
             data["skipped"],
-            [{"id": book.id, "reason": "unresolved planned (recover_file_moves --apply)"}],
+            [
+                {
+                    "id": book.id,
+                    "reason": "unresolved planned (recover_file_moves --apply)",
+                    "title": "Skipped",
+                    "author": "Smith, John",
+                }
+            ],
         )
+
+
+class PlanMovesCountTotalTests(MovesFixtureMixin, TestCase):
+    def _skipped(self, name):
+        book, _ = self._make_book(name)
+        FileMove.objects.create(
+            book=book,
+            kind=FileMove.Kind.MAIN,
+            db_field=FileMove.DBField.FILE_PATH,
+            source_path=book.file_path,
+            target_path=str(Path(self.temp_dir) / "elsewhere" / name),
+            state=FileMove.State.PLANNED,
+        )
+        return book
+
+    def test_count_total_true_scans_all_and_returns_exact_total(self):
+        a, _ = self._make_book("a.pdf")
+        b, _ = self._make_book("b.pdf")
+        c = self._skipped("c.pdf")
+        plan = plan_moves(limit=1, count_total=True)
+
+        self.assertEqual(plan["total"], 2)  # A and B are plannable
+        self.assertEqual([s["id"] for s in plan["skipped"]], [c.id])
+        self.assertEqual([e["id"] for e in plan["planned"]], [a.id])
+
+    def test_default_stops_at_limit_and_omits_total(self):
+        a, _ = self._make_book("a.pdf")
+        b, _ = self._make_book("b.pdf")
+        c = self._skipped("c.pdf")
+        plan = plan_moves(limit=1)
+
+        self.assertNotIn("total", plan)
+        self.assertEqual(plan["skipped"], [])
+        self.assertEqual([e["id"] for e in plan["planned"]], [a.id])
 
 
 class StatusViewDataTests(MovesFixtureMixin, TestCase):
@@ -136,3 +177,46 @@ class StatusViewDataTests(MovesFixtureMixin, TestCase):
         self.assertEqual(data["completed_rows"][0]["id"], row.id)
         self.assertEqual(data["completed_rows"][0]["source"], "/tmp/mv/book.pdf")
         self.assertEqual(data["completed_rows"][0]["target"], "/tmp/mv/out/book.pdf")
+
+    def test_status_rows_carry_title_and_author(self):
+        nr, _ = self._make_book("nr.pdf", title="Need Review", author="Jane Doe")
+        fl, _ = self._make_book("fl.pdf", title="Failed Book", author="John Smith")
+        cp, _ = self._make_book("cp.pdf", title="Completed Book", author="Jane Doe")
+        self._row(FileMove.State.NEEDS_REVIEW, book=nr, review_flags=["cover-missing"])
+        self._row(FileMove.State.FAILED, book=fl, error="boom")
+        self._row(FileMove.State.PURGED, book=cp)
+
+        data = status_view_data()
+
+        self.assertEqual(data["needs_review_rows"][0].get("title"), "Need Review")
+        self.assertEqual(data["needs_review_rows"][0].get("author"), "Doe, Jane")
+        self.assertEqual(data["failed_rows"][0].get("title"), "Failed Book")
+        self.assertEqual(data["failed_rows"][0].get("author"), "Smith, John")
+        self.assertEqual(data["completed_rows"][0].get("title"), "Completed Book")
+        self.assertEqual(data["completed_rows"][0].get("author"), "Doe, Jane")
+
+    def test_status_title_author_query_count_stable(self):
+        from django.db import connection
+
+        from django.test.utils import CaptureQueriesContext
+
+        def _add(n):
+            for i in range(n):
+                b, _ = self._make_book(f"nr{n}-{i}.pdf", title=f"NR {i}", author="Jane Doe")
+                self._row(FileMove.State.NEEDS_REVIEW, book=b, review_flags=["cover-missing"])
+                b, _ = self._make_book(f"fl{n}-{i}.pdf", title=f"FL {i}", author="Jane Doe")
+                self._row(FileMove.State.FAILED, book=b, error="boom")
+                b, _ = self._make_book(f"cp{n}-{i}.pdf", title=f"CP {i}", author="Jane Doe")
+                self._row(FileMove.State.PURGED, book=b)
+
+        _add(1)
+        with CaptureQueriesContext(connection) as ctx1:
+            status_view_data()
+        n1 = len(ctx1.captured_queries)
+
+        _add(4)  # now 5 rows of each kind
+        with CaptureQueriesContext(connection) as ctx2:
+            status_view_data()
+        n2 = len(ctx2.captured_queries)
+
+        self.assertEqual(n1, n2)
