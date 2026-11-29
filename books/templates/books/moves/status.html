@@ -5,7 +5,7 @@
 
 {% block extra_css %}
 <link rel="stylesheet" href="{% static 'book/css/unified-tables.css' %}">
-{% if in_flight %}<meta http-equiv="refresh" content="10">{% endif %}
+{% if refresh %}<meta http-equiv="refresh" content="10">{% endif %}
 {% endblock %}
 
 {% block content %}
@@ -21,6 +21,32 @@
             <a href="{% url 'books:moves_plan' %}">Move plan</a>
         </div>
     </div>
+
+    {% if job %}
+    <div class="mb-3">
+        <h3>Move run</h3>
+        <p>Status: {{ job.status }}</p>
+        <p>{{ job.done }} of {{ job.total }} done</p>
+        {% if job.current_book_id %}
+        <p>Current book: {{ job.current_book_id }}</p>
+        {% endif %}
+        <p>Moved: {{ job.counts.moved }} · Needs review: {{ job.counts.needs_review }} · Failed: {{ job.counts.failed }} · Skipped: {{ job.counts.skipped }}</p>
+        {% if job.started_at %}<p>Started: {{ job.started_at }}</p>{% endif %}
+        {% if job.finished_at %}<p>Finished: {{ job.finished_at }}</p>{% endif %}
+        {% if job.status == "running" %}
+        <form method="post" action="{% url 'books:moves_stop' %}">
+            {% csrf_token %}
+            <input type="hidden" name="job_id" value="{{ job.job_id }}">
+            <button type="submit" class="btn btn-danger">Stop</button>
+        </form>
+        {% endif %}
+        {% if job.status == "interrupted" %}
+        <div class="alert alert-warning">
+            Interrupted: recover with python manage.py recover_file_moves --apply
+        </div>
+        {% endif %}
+    </div>
+    {% endif %}
 
     {% if in_flight %}
     <div class="alert alert-warning">

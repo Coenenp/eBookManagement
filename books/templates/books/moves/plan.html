@@ -29,6 +29,20 @@
         </div>
     </div>
 
+    {% if job %}
+    <div class="alert alert-info">
+        A move run is in progress.
+        <a href="{% url 'books:moves_status' %}">View status</a>
+    </div>
+    {% elif total > 0 %}
+    <form method="post" action="{% url 'books:moves_start' %}" class="mb-3">
+        {% csrf_token %}
+        <label for="count">Type the number of books shown ({{ total }}) to move them now</label>
+        <input type="number" name="count" id="count" min="1" required>
+        <button type="submit" class="btn btn-primary">Move now</button>
+    </form>
+    {% endif %}
+
     <div class="table-responsive">
         <table class="table unified-table table-striped table-hover">
             <thead>
