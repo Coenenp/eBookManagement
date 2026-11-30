@@ -142,9 +142,11 @@ urlpatterns = [
     path("batches/<str:batch_id>/hold/", batches_views.BatchHoldView.as_view(), name="batch_hold"),
     path("batches/<str:batch_id>/unhold/", batches_views.BatchUnholdView.as_view(), name="batch_unhold"),
     path("batches/<str:batch_id>/apply/", batches_views.BatchApplyView.as_view(), name="batch_apply"),
-    # Moves (read only)
+    # Moves
     path("moves/", moves_views.MovesPlanView.as_view(), name="moves_plan"),
     path("moves/status/", moves_views.MovesStatusView.as_view(), name="moves_status"),
+    path("moves/start/", moves_views.MovesStartView.as_view(), name="moves_start"),
+    path("moves/stop/", moves_views.MovesStopView.as_view(), name="moves_stop"),
     # Scanning
     path("trigger_scan/", views.TriggerScanView.as_view(), name="trigger_scan"),
     path("scan_status/", views.ScanStatusView.as_view(), name="scan_status"),

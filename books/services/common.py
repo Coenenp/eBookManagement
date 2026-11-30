@@ -3,11 +3,25 @@ Cover management service for handling book cover operations.
 """
 
 import logging
+import uuid
 from pathlib import Path
 
 from books.utils.image_utils import encode_cover_to_base64
 
 logger = logging.getLogger("books.scanner")
+
+
+def canonical_uuid(value):
+    """Return the canonical lowercase uuid string for ``value``, or ``None``.
+
+    The single shared rule for accepting a batch or move id: only a value that
+    parses as a uuid may reach a path.  Returns the normalized form (lowercase,
+    no braces, canonical hyphenation) or ``None`` for anything else.
+    """
+    try:
+        return str(uuid.UUID(value))
+    except (ValueError, AttributeError, TypeError):
+        return None
 
 
 def _cover_data_uri(cover_path):

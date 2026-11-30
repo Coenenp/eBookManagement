@@ -1,15 +1,20 @@
-"""Read-only moves plan and status views.
+"""Moves plan, status, and start/stop views.
 
-Both pages call the shared service functions in :mod:`books.services.moves`
-(``plan_moves``/``plan_rows`` and ``status_view_data``) and hold no pipeline
-logic of their own.  This pull request is read-only: no button starts, stops or
-reverts anything, so there is no POST, no thread and no job file.
+The plan and status pages call the shared service functions in
+:mod:`books.services.moves` (``plan_moves``/``plan_rows`` and
+``status_view_data``) and :mod:`books.services.move_jobs` (``current_job``,
+``job_status``, ``start_move_job``, ``request_stop``); these views hold no
+pipeline logic of their own.  Starting and stopping a move run are POST-only
+actions that report their result through Django messages and redirect back to
+the status page (the same pattern as the batch action views).
 """
 
+from django.contrib import messages
 from django.contrib.auth.mixins import LoginRequiredMixin
-from django.shortcuts import render
+from django.shortcuts import redirect, render
 from django.views.generic import View
 
+from books.services.move_jobs import current_job, job_status, request_stop, start_move_job
 from books.services.moves import MOVES_PAGE_LIMIT, plan_moves, plan_rows, status_view_data
 
 
@@ -26,6 +31,7 @@ class MovesPlanView(LoginRequiredMixin, View):
             "shown": data["shown"],
             "rows": data["rows"],
             "skipped": data["skipped"],
+            "job": current_job(),
         }
         return render(request, self.template_name, context)
 
@@ -36,6 +42,8 @@ class MovesStatusView(LoginRequiredMixin, View):
 
     def get(self, request):
         data = status_view_data()
+        job = job_status()
+        running = job is not None and job["status"] in ("running", "stopping")
         context = {
             "page_title": "Move Status",
             "counts_per_state": data["counts_per_state"],
@@ -44,5 +52,49 @@ class MovesStatusView(LoginRequiredMixin, View):
             "needs_review_rows": data["needs_review_rows"],
             "failed_rows": data["failed_rows"],
             "completed_rows": data["completed_rows"],
+            "job": job,
+            "refresh": data["in_flight"] or running,
         }
         return render(request, self.template_name, context)
+
+
+class _MoveActionView(LoginRequiredMixin, View):
+    """Shared POST-only base for the start / stop actions.
+
+    Runs the sub-view's ``_act``, reports a refusal as an error message or a
+    success message, and redirects to the status page.
+    """
+
+    http_method_names = ["post"]
+
+    def post(self, request):
+        result = self._act(request)
+        if result.get("refusal"):
+            messages.error(request, result["refusal"])
+        else:
+            messages.success(request, result["message"])
+        return redirect("books:moves_status")
+
+    def _act(self, request):  # pragma: no cover - abstract
+        raise NotImplementedError
+
+
+class MovesStartView(_MoveActionView):
+    def _act(self, request):
+        try:
+            typed = int(request.POST.get("count", ""))
+        except (TypeError, ValueError):
+            return {"refusal": "invalid count"}
+        result = start_move_job(typed)
+        if result.get("refusal"):
+            return result
+        return {"message": f"started move run {result['job_id']}"}
+
+
+class MovesStopView(_MoveActionView):
+    def _act(self, request):
+        job_id = request.POST.get("job_id", "")
+        result = request_stop(job_id)
+        if result.get("refusal"):
+            return result
+        return {"message": f"stop requested for {result['job_id']}"}

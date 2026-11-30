@@ -8,7 +8,6 @@ base template).
 """
 
 import json
-import uuid
 from pathlib import Path
 
 from django.conf import settings
@@ -28,6 +27,7 @@ from books.services.batches import (
     reject_books,
     remove_holds,
 )
+from books.services.common import canonical_uuid
 
 
 def _manifest_dir():
@@ -45,9 +45,8 @@ def _resolve_manifest(raw):
     (traversal, malformed, missing) is 404 before any path is built.  This is
     the single shared batch-id check for every batch view.
     """
-    try:
-        batch_id = str(uuid.UUID(raw))
-    except (ValueError, AttributeError, TypeError):
+    batch_id = canonical_uuid(raw)
+    if batch_id is None:
         raise Http404("unknown batch")
     path = _manifest_dir() / f"{batch_id}.json"
     if not path.is_file():

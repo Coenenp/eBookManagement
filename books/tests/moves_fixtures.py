@@ -9,6 +9,7 @@ old tests are left untouched.
 import shutil
 import tempfile
 from pathlib import Path
+from unittest import mock
 
 from books.models import FinalMetadata
 from books.tests.test_helpers import create_test_book_with_file, create_test_scan_folder
@@ -21,6 +22,15 @@ class MovesFixtureMixin:
         self.temp_dir = tempfile.mkdtemp()
         self.addCleanup(lambda: shutil.rmtree(self.temp_dir, ignore_errors=True))
         self.scan_folder = create_test_scan_folder(temp_dir=self.temp_dir)
+        # No test starts the keep-alive thread: ``run_move_job`` is called
+        # synchronously, so ``_start_keepalive`` is patched to a no-op.
+        self._keepalive = mock.patch(
+            "books.services.move_jobs._start_keepalive",
+            return_value=lambda: None,
+            create=True,
+        )
+        self._keepalive.start()
+        self.addCleanup(self._keepalive.stop)
 
     def _make_book(
         self,
