@@ -2,6 +2,7 @@
 
 import datetime
 import json
+import uuid
 from pathlib import Path
 from unittest import mock
 
@@ -140,3 +141,67 @@ class MovesRunMethodAndAuthTests(_MoveRunViewBase):
         csrf_client.force_login(self.user)
         resp = csrf_client.post(self._start_url(), {"count": "1"})
         self.assertEqual(resp.status_code, 403)
+
+
+class MovesStartFormLimitTests(_MoveRunViewBase):
+    def test_start_form_uses_shown_count_and_limits_run(self):
+        self._make_book("a.pdf", title="A")
+        self._make_book("b.pdf", title="B")
+        self._make_book("c.pdf", title="C")
+        with mock.patch("books.services.move_jobs.MOVES_PAGE_LIMIT", 2), mock.patch(
+            "books.views.moves.MOVES_PAGE_LIMIT", 2
+        ):
+            content = self.client.get(self._plan_url()).content.decode()
+            self.assertIn("Type the number of books shown (2) to move them now", content)
+            self.assertIn("showing the first 2 of 3 planned books", content)
+            self.assertIn("the next run takes the rest", content)
+
+            # typing 2 starts a run for exactly 2 books
+            with mock.patch("books.services.move_jobs.threading.Thread"):
+                resp = self.client.post(self._start_url(), {"count": "2"})
+            self.assertRedirects(resp, self._status_url())
+            files = self._job_files()
+            self.assertEqual(len(files), 1)
+            job = self._read_job(files[0][:-5])
+            self.assertEqual(job["total"], 2)
+            self.assertEqual(len(job["plan"]["planned"]), 2)
+
+            # typing 3 is refused with the exact refusal text
+            with mock.patch("books.services.move_jobs.threading.Thread"):
+                resp = self.client.post(self._start_url(), {"count": "3"}, follow=True)
+            self.assertIn("refusing: typed 3, run moves 2", resp.content.decode())
+
+
+class MovesMissingViewTests(_MoveRunViewBase):
+    def test_non_integer_count_shows_invalid_and_creates_nothing(self):
+        self._make_book("a.pdf", title="A")
+        resp = self.client.post(self._start_url(), {"count": "abc"}, follow=True)
+        self.assertIn("invalid count", resp.content.decode())
+        self.assertEqual(self._job_files(), [])
+
+    def test_second_start_while_queued_refuses_no_second_job(self):
+        self._make_book("a.pdf", title="A")
+        with mock.patch("books.services.move_jobs.threading.Thread"):
+            self.client.post(self._start_url(), {"count": "1"})
+        self.assertEqual(len(self._job_files()), 1)
+        with mock.patch("books.services.move_jobs.threading.Thread"):
+            resp = self.client.post(self._start_url(), {"count": "1"}, follow=True)
+        self.assertIn("refusing: a move run is already in progress", resp.content.decode())
+        self.assertEqual(len(self._job_files()), 1)
+
+    def test_stop_invalid_or_unknown_id_refuses_no_stop_file(self):
+        for bad in ("../evil", str(uuid.uuid4())):
+            resp = self.client.post(self._stop_url(), {"job_id": bad}, follow=True)
+            self.assertIn("refusing: job not running", resp.content.decode())
+        self.assertEqual(list(Path(self.temp_dir).rglob("*.stop")), [])
+
+    def test_start_success_message_shown_on_status(self):
+        self._make_book("a.pdf", title="A")
+        with mock.patch("books.services.move_jobs.threading.Thread"):
+            resp = self.client.post(self._start_url(), {"count": "1"}, follow=True)
+        self.assertIn("started move run", resp.content.decode())
+
+    def test_stop_success_message_shown_on_status(self):
+        job_id = self._running_job_id()
+        resp = self.client.post(self._stop_url(), {"job_id": job_id}, follow=True)
+        self.assertIn("stop requested for", resp.content.decode())

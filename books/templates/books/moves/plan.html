@@ -20,7 +20,7 @@
             </p>
             {% if shown < total %}
             <p class="unified-table-subtitle">
-                showing the first {{ shown }}
+                showing the first {{ shown }} of {{ total }} planned books. This run moves these {{ shown }}, the next run takes the rest.
             </p>
             {% endif %}
         </div>
@@ -34,10 +34,10 @@
         A move run is in progress.
         <a href="{% url 'books:moves_status' %}">View status</a>
     </div>
-    {% elif total > 0 %}
+    {% elif shown > 0 %}
     <form method="post" action="{% url 'books:moves_start' %}" class="mb-3">
         {% csrf_token %}
-        <label for="count">Type the number of books shown ({{ total }}) to move them now</label>
+        <label for="count">Type the number of books shown ({{ shown }}) to move them now</label>
         <input type="number" name="count" id="count" min="1" required>
         <button type="submit" class="btn btn-primary">Move now</button>
     </form>
