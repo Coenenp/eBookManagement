@@ -13,6 +13,7 @@ from pathlib import Path, PurePosixPath, PureWindowsPath
 from django.db.models import Case, Count, IntegerField, Max, Value, When
 
 from books.models import Book, FileMove
+from books.services.common import canonical_uuid
 from books.utils.renaming_engine import RenamingEngine, is_renamable
 from books.utils.safe_move import NeedsReview, safe_move_book
 from books.utils.safe_move.book import _cover_flag
@@ -521,11 +522,30 @@ def move_status(batch_id=None, limit=50):
         .values("id", "book_id", "state", "source_path", "target_path")
     )
 
+    # One entry per completed move batch (rows in pending_deletion/purged),
+    # newest first, so the undo page can offer each batch for a revert.
+    completed_batches = [
+        {
+            "batch_id": r["batch_id"],
+            "date": r["last"],
+            "count": r["n"],
+        }
+        for r in (
+            qs.filter(state__in=completed_states)
+            .exclude(batch_id="")
+            .order_by()
+            .values("batch_id")
+            .annotate(n=Count("id"), last=Max("created_at"))
+            .order_by("-last")
+        )
+    ]
+
     return {
         "counts_per_state": counts_per_state,
         "counts_per_batch": counts_per_batch,
         "review_rows": review_rows,
         "completed_rows": completed_rows,
+        "completed_batches": completed_batches,
     }
 
 
@@ -761,3 +781,138 @@ def revert_moves(batch_id=None, book_ids=None, execute=False):
             _remove_empty_dirs(parent, stop)
 
     return {"plan": plan, "refusals": refusals, "failed": failed, "counts": counts, "dry_run": False}
+
+
+def _parse_undo_selection(batch, book_ids):
+    """Parse and validate an undo selection; return ``(batch_id, book_ids, error)``.
+
+    ``batch`` is a raw batch id string and ``book_ids`` a raw comma separated
+    string (both optional).  A batch id must be the canonical lowercase uuid
+    form; a book ids list must be whole numbers and at most ``MOVES_PAGE_LIMIT``
+    ids; at least one of the two must be present.  On any failure the returned
+    ``error`` is True and the first two values are ``None``.
+    """
+    batch_id = (batch or "").strip() or None
+    raw_ids = (book_ids or "").strip() or None
+
+    if batch_id is not None:
+        canonical = canonical_uuid(batch_id)
+        if canonical is None or canonical != batch_id:
+            return None, None, True
+
+    parsed_ids = None
+    if raw_ids is not None:
+        parts = [p.strip() for p in raw_ids.split(",") if p.strip()]
+        if not parts or any(not p.isdigit() for p in parts):
+            return None, None, True
+        parsed_ids = [int(p) for p in parts]
+        if len(parsed_ids) > MOVES_PAGE_LIMIT:
+            return None, None, True
+
+    if batch_id is None and parsed_ids is None:
+        return None, None, True
+
+    return batch_id, parsed_ids, False
+
+
+def _undo_plan_rows(plan):
+    """One display dict per revert plan row, with title and author resolved via
+    a single bulk ``Book``/``FinalMetadata`` lookup (not one query per row)."""
+    from books.models import Book
+
+    book_ids = [e["book_id"] for e in plan]
+    books = {
+        b.id: b
+        for b in Book.objects.select_related("finalmetadata").filter(id__in=book_ids)
+    }
+    rows = []
+    for e in plan:
+        book = books.get(e["book_id"])
+        fm = book.finalmetadata if book is not None else None
+        title, author = _display_title_and_author(fm)
+        rows.append(
+            {
+                "id": e["id"],
+                "book_id": e["book_id"],
+                "title": title,
+                "author": author,
+                "source_path": e["source_path"],
+                "target_path": e["target_path"],
+                "archived_path": e["archived_path"],
+            }
+        )
+    return rows
+
+
+def undo_view_data(batch=None, book_ids=None):
+    """The undo page's data: the completed batches and, when a selection is
+    given and valid, the dry-run plan and refusals of ``revert_moves`` as
+    display rows.  Writes nothing."""
+    from books.services.move_jobs import current_job
+
+    status = move_status()
+    data = {
+        "batches": status["completed_batches"],
+        "batch_id": None,
+        "book_ids": None,
+        "selection_error": None,
+        "rows": [],
+        "refusals": [],
+        "counts": None,
+        "job": current_job(),
+    }
+
+    if not (batch or "").strip() and not (book_ids or "").strip():
+        return data
+
+    batch_id, parsed_ids, error = _parse_undo_selection(batch, book_ids)
+    if error:
+        data["selection_error"] = "refusing: invalid selection"
+        return data
+
+    data["batch_id"] = batch_id
+    data["book_ids"] = parsed_ids
+    result = revert_moves(batch_id=batch_id, book_ids=parsed_ids, execute=False)
+    data["counts"] = result["counts"]
+    data["refusals"] = [
+        {"id": r["id"], "reason": r["reason"]} for r in result["refusals"]
+    ]
+    data["rows"] = _undo_plan_rows(result["plan"])
+    return data
+
+
+def undo_moves(batch_id=None, book_ids=None, typed_count=None):
+    """Undo a selection of completed moves (the POST action of the undo page).
+
+    Recomputes the dry run at POST time and refuses (changing nothing) with
+    ``refusing: invalid selection``, ``refusing: nothing to undo``,
+    ``refusing: typed X, undo plans Y`` or ``refusing: a move run is in
+    progress``.  Otherwise it runs ``revert_moves(execute=True)`` and returns
+    the restored count, failed rows and refusals.  The single implementation of
+    the revert is :func:`revert_moves` (the same function the command calls).
+    """
+    from books.services.move_jobs import current_job
+
+    batch_id, book_ids, error = _parse_undo_selection(batch_id, book_ids)
+    if error:
+        return {"refusal": "refusing: invalid selection"}
+
+    if current_job() is not None:
+        return {"refusal": "refusing: a move run is in progress"}
+
+    dry = revert_moves(batch_id=batch_id, book_ids=book_ids, execute=False)
+    planned = dry["counts"]["planned"]
+    if planned == 0:
+        return {"refusal": "refusing: nothing to undo"}
+    if typed_count != planned:
+        return {"refusal": f"refusing: typed {typed_count}, undo plans {planned}"}
+
+    result = revert_moves(batch_id=batch_id, book_ids=book_ids, execute=True)
+    restored = result["counts"]["restored"]
+    return {
+        "message": f"undone {restored} moves",
+        "restored": restored,
+        "failed": result["failed"],
+        "refusals": result["refusals"],
+        "planned": result["counts"]["planned"],
+    }

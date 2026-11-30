@@ -1,0 +1,126 @@
+{% extends 'books/base.html' %}
+{% load static %}
+
+{% block title %}Undo Moves - Ebook Library Manager{% endblock %}
+
+{% block extra_css %}
+<link rel="stylesheet" href="{% static 'book/css/unified-tables.css' %}">
+{% endblock %}
+
+{% block content %}
+<div class="unified-table-container">
+    <div class="unified-table-header">
+        <div>
+            <h2 class="unified-table-title">
+                <i class="fas fa-undo"></i>
+                Undo Moves
+            </h2>
+            <p class="unified-table-subtitle">
+                Undo completed moves: restore the archived originals and delete the moved files.
+            </p>
+        </div>
+        <div class="unified-table-actions">
+            <a href="{% url 'books:moves_status' %}">Move status</a>
+        </div>
+    </div>
+
+    <form method="get" action="{% url 'books:moves_undo' %}" class="mb-3">
+        <label for="batch">Batch id</label>
+        <input type="text" name="batch" id="batch" value="{{ request.GET.batch|default:'' }}">
+        <label for="book_ids">or book ids (comma separated)</label>
+        <input type="text" name="book_ids" id="book_ids" value="{{ request.GET.book_ids|default:'' }}">
+        <button type="submit" class="btn btn-secondary">Show dry run</button>
+    </form>
+
+    {% if selection_error %}
+    <div class="alert alert-danger">{{ selection_error }}</div>
+    {% endif %}
+
+    {% if counts %}
+    <h3>Dry run</h3>
+    <p>planned {{ counts.planned }}, refusals {{ counts.refused }}</p>
+
+    {% if rows %}
+    <div class="table-responsive">
+        <table class="table unified-table table-striped table-hover">
+            <thead>
+                <tr><th>Title</th><th>Author</th><th>Restore</th><th>Delete</th></tr>
+            </thead>
+            <tbody>
+                {% for row in rows %}
+                <tr>
+                    <td class="item-name" data-label="Title">{{ row.title }}</td>
+                    <td data-label="Author">{{ row.author }}</td>
+                    <td data-label="Restore">{{ row.source_path }} &larr; {{ row.archived_path }}</td>
+                    <td data-label="Delete">{{ row.target_path }}</td>
+                </tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    </div>
+    {% endif %}
+
+    {% if refusals %}
+    <h4>Refusals</h4>
+    <div class="table-responsive">
+        <table class="table unified-table table-striped table-hover">
+            <thead>
+                <tr><th>Row</th><th>Reason</th></tr>
+            </thead>
+            <tbody>
+                {% for r in refusals %}
+                <tr>
+                    <td data-label="Row">{{ r.id }}</td>
+                    <td data-label="Reason">{{ r.reason }}</td>
+                </tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    </div>
+    {% endif %}
+
+    {% if job %}
+    <div class="alert alert-info">
+        A move run is in progress. Undo is disabled until it finishes.
+    </div>
+    {% elif counts.planned > 0 %}
+    <form method="post" action="{% url 'books:moves_undo_run' %}" class="mb-3">
+        {% csrf_token %}
+        {% if batch_id %}<input type="hidden" name="batch" value="{{ batch_id }}">{% endif %}
+        {% if book_ids %}<input type="hidden" name="book_ids" value="{{ book_ids|join:"," }}">{% endif %}
+        <label for="count">Type the number of planned rows ({{ counts.planned }}) to undo them now</label>
+        <input type="number" name="count" id="count" min="1" required>
+        <button type="submit" class="btn btn-danger">Undo now</button>
+    </form>
+    {% endif %}
+    {% endif %}
+
+    <h3>Completed batches</h3>
+    <div class="table-responsive">
+        <table class="table unified-table table-striped table-hover">
+            <thead>
+                <tr><th>Batch</th><th>Date</th><th>Rows</th></tr>
+            </thead>
+            <tbody>
+                {% for b in batches %}
+                <tr>
+                    <td class="item-name" data-label="Batch">
+                        <a href="{% url 'books:moves_undo' %}?batch={{ b.batch_id }}">{{ b.batch_id }}</a>
+                    </td>
+                    <td class="date-display" data-label="Date">{{ b.date|date:"M d, Y H:i" }}</td>
+                    <td data-label="Rows">{{ b.count }}</td>
+                </tr>
+                {% empty %}
+                <tr>
+                    <td colspan="3" class="table-empty">
+                        <i class="fas fa-undo"></i>
+                        <h5>No completed batches</h5>
+                        <p>No completed move batches to undo.</p>
+                    </td>
+                </tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    </div>
+</div>
+{% endblock %}

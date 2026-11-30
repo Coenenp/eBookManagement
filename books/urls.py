@@ -147,6 +147,8 @@ urlpatterns = [
     path("moves/status/", moves_views.MovesStatusView.as_view(), name="moves_status"),
     path("moves/start/", moves_views.MovesStartView.as_view(), name="moves_start"),
     path("moves/stop/", moves_views.MovesStopView.as_view(), name="moves_stop"),
+    path("moves/undo/", moves_views.MovesUndoView.as_view(), name="moves_undo"),
+    path("moves/undo/run/", moves_views.MovesUndoRunView.as_view(), name="moves_undo_run"),
     # Scanning
     path("trigger_scan/", views.TriggerScanView.as_view(), name="trigger_scan"),
     path("scan_status/", views.ScanStatusView.as_view(), name="scan_status"),
