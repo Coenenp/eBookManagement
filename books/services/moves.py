@@ -635,6 +635,8 @@ def revert_moves(batch_id=None, book_ids=None, execute=False):
     are ignored, and every selected row must pass all of the following checks —
     otherwise the whole revert is refused and nothing changes:
 
+    * ``unverifiable`` — the row has no ``new_sha256`` or ``archived_sha256``,
+      so the revert cannot verify either the moved file or the archive.
     * ``archive-missing`` — the archived original is missing.
     * ``archive-hash-mismatch`` — the archive no longer hashes to the journal.
     * ``target-modified`` — the target still exists and no longer matches
@@ -695,12 +697,14 @@ def revert_moves(batch_id=None, book_ids=None, execute=False):
         for row in rows
     ]
 
-    # Refuse the whole revert when any archive is missing or hashes wrong, a
-    # target was modified in place, or a source has reappeared with different
-    # content.
+    # Refuse the whole revert when a row has no archive/new hash to verify
+    # against, any archive is missing or hashes wrong, a target was modified in
+    # place, or a source has reappeared with different content.
     refusals = []
     for row in rows:
-        if not _archive_present(row):
+        if not row.new_sha256 or not row.archived_sha256:
+            refusals.append({"id": row.id, "reason": "unverifiable"})
+        elif not _archive_present(row):
             refusals.append({"id": row.id, "reason": "archive-missing"})
         elif not _archive_matches(row):
             refusals.append({"id": row.id, "reason": "archive-hash-mismatch"})

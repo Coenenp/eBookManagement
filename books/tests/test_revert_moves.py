@@ -181,6 +181,40 @@ class RevertMovesTests(TestCase):
         self.assertEqual(result["refusals"], [])
         self.assertEqual(result["counts"]["restored"], 1)
 
+    def test_empty_new_sha256_refuses_unverifiable(self):
+        book, src, target, archive, row, data = self._moved_book("un1.pdf")
+        row.new_sha256 = ""
+        row.save(update_fields=["new_sha256"])
+        result = revert_moves(book_ids=[book.id], execute=True)
+        self.assertEqual(result["counts"]["restored"], 0)
+        self.assertEqual([r["reason"] for r in result["refusals"]], ["unverifiable"])
+        self.assertEqual(result["counts"]["refused"], 1)
+        self.assertFalse(src.exists())  # nothing restored
+        self.assertTrue(target.exists())  # nothing deleted
+        row.refresh_from_db()
+        self.assertEqual(row.state, FileMove.State.PENDING_DELETION)
+
+    def test_empty_archived_sha256_refuses_unverifiable(self):
+        book, src, target, archive, row, data = self._moved_book("un2.pdf")
+        row.archived_sha256 = ""
+        row.save(update_fields=["archived_sha256"])
+        result = revert_moves(book_ids=[book.id], execute=True)
+        self.assertEqual(result["counts"]["restored"], 0)
+        self.assertEqual([r["reason"] for r in result["refusals"]], ["unverifiable"])
+        self.assertEqual(result["counts"]["refused"], 1)
+        row.refresh_from_db()
+        self.assertEqual(row.state, FileMove.State.PENDING_DELETION)
+
+    def test_unverifiable_dry_run_lists_refusal(self):
+        book, src, target, archive, row, data = self._moved_book("un3.pdf")
+        row.new_sha256 = ""
+        row.save(update_fields=["new_sha256"])
+        result = revert_moves(book_ids=[book.id])
+        self.assertTrue(result["dry_run"])
+        self.assertEqual([r["reason"] for r in result["refusals"]], ["unverifiable"])
+        self.assertEqual(result["counts"]["refused"], 1)
+        self.assertEqual(result["counts"]["restored"], 0)
+
     def test_remove_empty_dirs_never_climbs_outside_stop(self):
         root = Path(self.temp_dir)
         stop = root / "scan"
@@ -328,6 +362,17 @@ class RevertMovesCommandTests(TestCase):
                 stdout=out,
             )
         self.assertIn(f"failed {r2.id} | failed: boom", out.getvalue())
+
+    def test_unverifiable_refusal_printed(self):
+        book, src, target, archive, row = self._moved_book("unv.pdf")
+        row.new_sha256 = ""
+        row.save(update_fields=["new_sha256"])
+        out = StringIO()
+        call_command("revert_moves", "--book-id", str(book.id), "--execute", stdout=out)
+        self.assertIn(f"refusal {row.id} | unverifiable", out.getvalue())
+        self.assertTrue(target.exists())  # nothing deleted
+        row.refresh_from_db()
+        self.assertEqual(row.state, FileMove.State.PENDING_DELETION)
 
     def test_empty_selection_prints_nothing_to_do(self):
         out = StringIO()
