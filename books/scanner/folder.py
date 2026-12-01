@@ -27,7 +27,7 @@ from books.models import (
 )
 from books.scanner.external import query_metadata_and_covers
 from books.scanner.extractors import comic, epub, mobi, opf, pdf
-from books.scanner.file_ops import find_cover_file, find_opf_file, get_file_format
+from books.scanner.file_ops import OpfFolderIndex, find_cover_file, find_opf_file, get_file_format
 from books.scanner.logging_helpers import log_scan_error, update_scan_progress
 from books.scanner.parsing import parse_path_metadata
 from books.scanner.resolver import resolve_final_metadata
@@ -239,6 +239,11 @@ def scan_directory(
 
     logger.info(f"Processing {len(ebook_files)} files in {directory}")
 
+    # One folder index per scan, built after resume slicing so it reflects the
+    # final ebook list. Both find_opf_file call sites (book processing and orphan
+    # handling) read through it instead of rescanning the lists once per ebook.
+    opf_index = OpfFolderIndex(opf_files, ebook_files)
+
     # Phase 1 Enhancement: Use content-type specific processing if enabled
     try:
         from books.scanner.content_processing import process_files_by_type
@@ -251,7 +256,7 @@ def scan_directory(
             "audiobooks",
         ]:
             logger.info(f"Using content-type specific processing for {scan_folder.content_type}")
-            process_files_by_type(ebook_files, scan_folder, cover_files, opf_files, rescan, enable_external_apis=enable_external_apis, ai_recognizer=ai_recognizer)
+            process_files_by_type(ebook_files, scan_folder, cover_files, opf_files, rescan, enable_external_apis=enable_external_apis, ai_recognizer=ai_recognizer, opf_index=opf_index)
 
             # Update progress for all files at once
             scan_status.processed_files += len(ebook_files)
@@ -275,6 +280,7 @@ def scan_directory(
                 total_files,
                 enable_external_apis=enable_external_apis,
                 ai_recognizer=ai_recognizer,
+                opf_index=opf_index,
             )
 
     except ImportError:
@@ -289,10 +295,11 @@ def scan_directory(
             total_files,
             enable_external_apis=enable_external_apis,
             ai_recognizer=ai_recognizer,
+            opf_index=opf_index,
         )
 
     # Handle orphaned files at the end
-    _handle_orphans(directory, cover_files, opf_files, ebook_files, scan_folder)
+    _handle_orphans(directory, cover_files, opf_files, ebook_files, scan_folder, opf_index=opf_index)
 
     # Mark books as deleted if their files no longer exist (rescan only)
     if rescan:
@@ -313,11 +320,11 @@ def _should_use_content_type_processing(ebook_files):
     return (comic_count > total_files * 0.5) or (audio_count > total_files * 0.5)
 
 
-def _process_files_individually(ebook_files, scan_folder, cover_files, opf_files, rescan, scan_status, total_files, enable_external_apis=True, ai_recognizer=None):
+def _process_files_individually(ebook_files, scan_folder, cover_files, opf_files, rescan, scan_status, total_files, enable_external_apis=True, ai_recognizer=None, opf_index=None):
     """Process files using the original individual approach"""
     for i, ebook_path in enumerate(ebook_files, 1):
         try:
-            _process_book(ebook_path, scan_folder, cover_files, opf_files, rescan, enable_external_apis=enable_external_apis, ai_recognizer=ai_recognizer, ebook_files=ebook_files)
+            _process_book(ebook_path, scan_folder, cover_files, opf_files, rescan, enable_external_apis=enable_external_apis, ai_recognizer=ai_recognizer, ebook_files=ebook_files, opf_index=opf_index)
 
             # Update global progress tracking
             scan_status.processed_files += 1
@@ -445,7 +452,7 @@ def _collect_files(directory, ebook_exts, cover_exts):
     return ebook_files, cover_files, opf_files
 
 
-def _process_book(file_path, scan_folder, cover_files, opf_files, rescan=False, enable_external_apis=True, ai_recognizer=None, ebook_files=None):
+def _process_book(file_path, scan_folder, cover_files, opf_files, rescan=False, enable_external_apis=True, ai_recognizer=None, ebook_files=None, opf_index=None):
     book, created = _get_or_create_book_by_path(
         file_path=file_path,
         scan_folder=scan_folder,
@@ -466,7 +473,7 @@ def _process_book(file_path, scan_folder, cover_files, opf_files, rescan=False, 
         primary_file.cover_internal_path = cover_internal_path or ""
         primary_file.has_internal_cover = has_internal_cover
 
-        primary_file.opf_path = find_opf_file(file_path, opf_files, ebook_files) or ""
+        primary_file.opf_path = find_opf_file(file_path, opf_files, ebook_files, index=opf_index) or ""
         primary_file.save()
 
     logger.info(f"[FILENAME PARSE] Path: {file_path}")
@@ -712,7 +719,7 @@ def _cleanup_missing_books(directory, scan_folder, found_files):
         logger.info(f"[CLEANUP] Reactivated {reactivated} books (files found again)")
 
 
-def _handle_orphans(directory, cover_files, opf_files, ebook_files, scan_folder):
+def _handle_orphans(directory, cover_files, opf_files, ebook_files, scan_folder, opf_index=None):
     # An OPF is an orphan when no ebook claims it via find_opf_file. Before the
     # matching rule tightened, an OPF in a folder with any ebooks was claimed by
     # the first book of that folder, so a stray OPF among several ebooks was
@@ -720,7 +727,7 @@ def _handle_orphans(directory, cover_files, opf_files, ebook_files, scan_folder)
     # matches becomes a placeholder book, exactly like an OPF that never matched.
     claimed = set()
     for ebook_path in ebook_files:
-        match = find_opf_file(ebook_path, opf_files, ebook_files)
+        match = find_opf_file(ebook_path, opf_files, ebook_files, index=opf_index)
         if match:
             claimed.add(match)
 

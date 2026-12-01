@@ -16,7 +16,10 @@ from unittest.mock import patch
 
 from django.test import TestCase
 
+from books.models import Book, BookFile, ScanFolder
+from books.scanner import folder as folder_module
 from books.scanner.file_ops import OpfFolderIndex, find_opf_file
+from books.scanner.folder import _collect_files, scan_directory
 
 
 # ---------------------------------------------------------------------------
@@ -180,3 +183,90 @@ class FindOpfFileParityTests(TestCase):
         win_ebook = "C:\\Books\\Author\\book.epub"
         win_opfs = ["C:\\Books\\Author\\metadata.opf", "C:\\Books\\Other\\metadata.opf"]
         self._check(win_ebook, win_opfs, [win_ebook], "windows paths")
+
+
+# ---------------------------------------------------------------------------
+# Scan-level tests. A scan builds one index and reuses it: find_opf_file must no
+# longer scan the whole ebook list on every call, and the OPF assignment per
+# ebook must be byte-for-byte the "no index" (one-off) result.
+# ---------------------------------------------------------------------------
+
+
+def _write_ebook(root, rel, body="ebook"):
+    path = root / rel
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(body)
+    return str(path)
+
+
+def _write_opf(root, rel):
+    path = root / rel
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("<package/>")
+    return str(path)
+
+
+class ScanOpfIndexWorkTests(TestCase):
+    """A scan reads the ebook list a constant number of times, not once per ebook."""
+
+    def _scan_once(self, n_ebooks):
+        """Scan a temp tree of ``n_ebooks`` ebooks, counting find_opf_file calls
+        that performed a full list scan (no prebuilt index)."""
+        root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, str(root), ignore_errors=True)
+        for i in range(n_ebooks):
+            _write_ebook(root, f"folder{i % 4}/book{i:02d}.epub")
+        sf = ScanFolder.objects.create(name="Linear", path=str(root), is_active=True)
+
+        full_scans = []
+        real_find = folder_module.find_opf_file
+
+        def spy(ebook_path, opf_files, ebook_files=None, index=None):
+            if index is None:
+                full_scans.append(ebook_path)
+            return real_find(ebook_path, opf_files, ebook_files, index=index)
+
+        with patch("books.scanner.folder.find_opf_file", side_effect=spy):
+            scan_directory(str(root), sf, enable_external_apis=False)
+        return len(full_scans)
+
+    def test_ebook_list_read_count_does_not_grow_with_N(self):
+        count_10 = self._scan_once(10)
+        count_40 = self._scan_once(40)
+        self.assertEqual(count_10, count_40)
+
+
+class ScanOpfIndexResultsTests(TestCase):
+    """The scan with the index assigns the same OPF per ebook as without it."""
+
+    def test_scan_opfs_match_one_off_results(self):
+        root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, str(root), ignore_errors=True)
+
+        # stem match, sole metadata.opf, stray opf among several ebooks, nested.
+        _write_ebook(root, "pair/a.epub")
+        _write_opf(root, "pair/a.opf")
+        _write_ebook(root, "single/only.epub")
+        _write_opf(root, "single/metadata.opf")
+        _write_ebook(root, "multi/m1.epub")
+        _write_ebook(root, "multi/m2.epub")
+        _write_opf(root, "multi/stray.opf")
+        _write_ebook(root, "nested/n.epub")
+        _write_opf(root, "nested/sub/n.opf")
+
+        ebook_files, cover_files, opf_files = _collect_files(str(root), {".epub"}, {".jpg"})
+
+        sf = ScanFolder.objects.create(name="Results", path=str(root), is_active=True)
+        scan_directory(str(root), sf, enable_external_apis=False)
+
+        # Every ebook's recorded OPF equals the one-off (index=None) result.
+        for ebook_path in ebook_files:
+            expected = find_opf_file(ebook_path, opf_files, ebook_files)
+            book_file = BookFile.objects.get(file_path=ebook_path)
+            self.assertEqual(book_file.opf_path or "", expected, f"opf mismatch for {ebook_path}")
+
+        # The unclaimed OPFs (by the one-off rule) become placeholders, nothing else.
+        claimed = {find_opf_file(e, opf_files, ebook_files) for e in ebook_files}
+        unclaimed = [o for o in opf_files if o not in claimed]
+        placeholders = Book.objects.filter(scan_folder=sf, is_placeholder=True)
+        self.assertEqual(sorted(p.primary_file.opf_path for p in placeholders), sorted(unclaimed))
