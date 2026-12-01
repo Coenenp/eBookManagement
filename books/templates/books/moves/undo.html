@@ -36,6 +36,12 @@
     <div class="alert alert-danger">{{ selection_error }}</div>
     {% endif %}
 
+    {% if job %}
+    <div class="alert alert-info">
+        A move run is in progress. Undo is disabled until it finishes.
+    </div>
+    {% endif %}
+
     {% if counts %}
     <h3>Dry run</h3>
     <p>planned {{ counts.planned }}, refusals {{ counts.refused }}</p>
@@ -79,9 +85,10 @@
     </div>
     {% endif %}
 
-    {% if job %}
-    <div class="alert alert-info">
-        A move run is in progress. Undo is disabled until it finishes.
+    {% if not job %}
+    {% if refusals %}
+    <div class="alert alert-warning">
+        Undo is blocked until the refused rows are resolved.
     </div>
     {% elif counts.planned > 0 %}
     <form method="post" action="{% url 'books:moves_undo_run' %}" class="mb-3">
@@ -92,6 +99,7 @@
         <input type="number" name="count" id="count" min="1" required>
         <button type="submit" class="btn btn-danger">Undo now</button>
     </form>
+    {% endif %}
     {% endif %}
     {% endif %}
 

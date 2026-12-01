@@ -80,7 +80,13 @@ class _MoveActionView(LoginRequiredMixin, View):
             messages.error(request, result["refusal"])
         else:
             messages.success(request, result["message"])
+            for text in self._extra_errors(result):
+                messages.error(request, text)
         return redirect("books:moves_status")
+
+    def _extra_errors(self, result):  # pragma: no cover - abstract
+        """Extra error messages to send after a successful action (default none)."""
+        return []
 
     def _act(self, request):  # pragma: no cover - abstract
         raise NotImplementedError
@@ -130,14 +136,11 @@ class MovesUndoRunView(_MoveActionView):
             return {"refusal": "invalid count"}
         return undo_moves(batch, book_ids, typed)
 
-    def post(self, request):
-        result = self._act(request)
-        if result.get("refusal"):
-            messages.error(request, result["refusal"])
-        else:
-            messages.success(request, result["message"])
-            for f in result.get("failed", []):
-                messages.error(request, f"undo failed row {f['id']}: {f['reason']}")
-            for r in result.get("refusals", []):
-                messages.error(request, f"undo refused {r['id']}: {r['reason']}")
-        return redirect("books:moves_status")
+    def _extra_errors(self, result):
+        return [
+            f"undo failed row {f['id']}: {f['reason']}"
+            for f in result.get("failed", [])
+        ] + [
+            f"undo refused {r['id']}: {r['reason']}"
+            for r in result.get("refusals", [])
+        ]

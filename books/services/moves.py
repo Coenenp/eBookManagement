@@ -897,10 +897,16 @@ def undo_moves(batch_id=None, book_ids=None, typed_count=None):
 
     Recomputes the dry run at POST time and refuses (changing nothing) with
     ``refusing: invalid selection``, ``refusing: nothing to undo``,
+    ``refusing: N rows refused, nothing changed, see the dry run``,
     ``refusing: typed X, undo plans Y`` or ``refusing: a move run is in
-    progress``.  Otherwise it runs ``revert_moves(execute=True)`` and returns
-    the restored count, failed rows and refusals.  The single implementation of
-    the revert is :func:`revert_moves` (the same function the command calls).
+    progress``.  A dry run with any refused row blocks the undo (before the
+    typed count is checked) and never calls ``revert_moves(execute=True)``.
+    When the execute still refuses every row (a change between the dry run and
+    the execute), the refusal is returned with the same text pattern rather
+    than a success.  Otherwise the revert runs and returns ``undone R of P
+    moves`` (R restored, P planned) plus the failed rows and refusals.  The
+    single implementation of the revert is :func:`revert_moves` (the same
+    function the command calls).
     """
     from books.services.move_jobs import current_job
 
@@ -913,17 +919,23 @@ def undo_moves(batch_id=None, book_ids=None, typed_count=None):
 
     dry = revert_moves(batch_id=batch_id, book_ids=book_ids, execute=False)
     planned = dry["counts"]["planned"]
+    refused = dry["counts"]["refused"]
     if planned == 0:
         return {"refusal": "refusing: nothing to undo"}
+    if refused:
+        return {"refusal": f"refusing: {refused} rows refused, nothing changed, see the dry run"}
     if typed_count != planned:
         return {"refusal": f"refusing: typed {typed_count}, undo plans {planned}"}
 
     result = revert_moves(batch_id=batch_id, book_ids=book_ids, execute=True)
     restored = result["counts"]["restored"]
+    refused = result["counts"]["refused"]
+    if restored == 0 and refused:
+        return {"refusal": f"refusing: {refused} rows refused, nothing changed, see the dry run"}
     return {
-        "message": f"undone {restored} moves",
+        "message": f"undone {restored} of {planned} moves",
         "restored": restored,
         "failed": result["failed"],
         "refusals": result["refusals"],
-        "planned": result["counts"]["planned"],
+        "planned": planned,
     }

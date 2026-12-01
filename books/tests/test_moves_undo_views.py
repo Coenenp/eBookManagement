@@ -3,9 +3,11 @@
 import hashlib
 import json
 import os
+import re
 import shutil
 import uuid
 from pathlib import Path
+from unittest import mock
 
 from django.contrib.auth import get_user_model
 from django.test import Client, TestCase
@@ -13,6 +15,7 @@ from django.urls import reverse
 from django.utils import timezone
 
 from books.models import FileMove
+from books.services.move_jobs import run_move_job, start_move_job
 from books.tests.moves_fixtures import MovesFixtureMixin
 
 
@@ -68,6 +71,31 @@ class _UndoViewBase(MovesFixtureMixin, TestCase):
             previous_paths={"file_path": str(src), "cover_path": "", "opf_path": "", "final_path": ""},
         )
         return book, src, target, archive, row, data
+
+    def _write_active_job(self):
+        """Write a fresh running job file so ``current_job`` sees it."""
+        job_id = str(uuid.uuid4())
+        self.jobs_dir.mkdir(parents=True, exist_ok=True)
+        (self.jobs_dir / f"{job_id}.json").write_text(
+            json.dumps(
+                {
+                    "job_id": job_id,
+                    "status": "running",
+                    "created_at": timezone.now().isoformat(),
+                    "started_at": timezone.now().isoformat(),
+                    "finished_at": None,
+                    "heartbeat": timezone.now().isoformat(),
+                    "total": 1,
+                    "done": 0,
+                    "current_book_id": None,
+                    "counts": {"moved": 0, "needs_review": 0, "failed": 0, "skipped": 0},
+                    "batch_id": "",
+                    "error": "",
+                    "plan": {"planned": [], "skipped": []},
+                }
+            )
+        )
+        return job_id
 
 
 class MovesUndoListViewTests(_UndoViewBase):
@@ -131,6 +159,30 @@ class MovesUndoListViewTests(_UndoViewBase):
         self.assertIn("Type the number of planned rows (1) to undo them now", content)
         self.assertIn('name="book_ids"', content)
 
+    def test_dry_run_with_refusal_hides_form_and_shows_blocked(self):
+        b1, s1, t1, a1, r1, d1 = self._completed_move("ok.pdf")
+        b2, s2, t2, a2, r2, d2 = self._completed_move("bad.pdf")
+        a2.unlink()  # archive missing -> refusal archive-missing
+        content = self.client.get(
+            self._undo_url(), {"book_ids": f"{b1.id},{b2.id}"}
+        ).content.decode()
+        self.assertIn("Undo is blocked until the refused rows are resolved.", content)
+        self.assertNotIn("Undo now", content)
+
+    def test_undo_form_hidden_during_move_run(self):
+        self._write_active_job()
+        content = self.client.get(self._undo_url()).content.decode()
+        self.assertIn(
+            "A move run is in progress. Undo is disabled until it finishes.", content
+        )
+        self.assertNotIn("Undo now", content)
+
+    def test_status_page_links_to_undo_and_back(self):
+        undo_page = self.client.get(self._undo_url()).content.decode()
+        self.assertIn(f'href="{reverse("books:moves_status")}"', undo_page)
+        status_page = self.client.get(self._status_url()).content.decode()
+        self.assertIn(f'href="{reverse("books:moves_undo")}"', status_page)
+
 
 class MovesUndoRunTests(_UndoViewBase):
     def test_right_count_restores_and_rolls_back(self):
@@ -138,7 +190,7 @@ class MovesUndoRunTests(_UndoViewBase):
         resp = self.client.post(
             self._run_url(), {"book_ids": str(book.id), "count": "1"}, follow=True
         )
-        self.assertIn("undone 1 moves", resp.content.decode())
+        self.assertIn("undone 1 of 1 moves", resp.content.decode())
         self.assertTrue(src.is_file())
         self.assertEqual(src.read_bytes(), data)
         self.assertFalse(target.exists())
@@ -202,6 +254,127 @@ class MovesUndoRunTests(_UndoViewBase):
             self._run_url(), {"book_ids": str(book.id), "count": "9"}, follow=True
         )
         self.assertIn("refusing: typed 9, undo plans 1", resp.content.decode())
+
+    def test_post_with_refusal_refuses_exact_text_and_no_change(self):
+        b1, s1, t1, a1, r1, d1 = self._completed_move("ok.pdf")
+        b2, s2, t2, a2, r2, d2 = self._completed_move("bad.pdf")
+        a2.unlink()  # archive missing -> refusal archive-missing
+        resp = self.client.post(
+            self._run_url(), {"book_ids": f"{b1.id},{b2.id}", "count": "2"}, follow=True
+        )
+        self.assertIn(
+            "refusing: 1 rows refused, nothing changed, see the dry run",
+            resp.content.decode(),
+        )
+        # No file changed.
+        self.assertTrue(t1.exists())
+        self.assertTrue(t2.exists())
+        self.assertFalse(s1.exists())
+        self.assertFalse(s2.exists())
+        # Journal rows unchanged.
+        r1.refresh_from_db()
+        r2.refresh_from_db()
+        self.assertEqual(r1.state, FileMove.State.PENDING_DELETION)
+        self.assertEqual(r2.state, FileMove.State.PENDING_DELETION)
+
+    def test_execute_refusals_zero_restored_refuses(self):
+        book, src, target, archive, row, data = self._completed_move("ok.pdf")
+
+        def _refusing_revert(batch_id=None, book_ids=None, execute=False):
+            if execute:
+                return {
+                    "plan": [],
+                    "refusals": [{"id": row.id, "reason": "target-modified"}],
+                    "failed": [],
+                    "counts": {
+                        "planned": 1, "restored": 0, "refused": 1, "nothing_to_do": False,
+                    },
+                    "dry_run": False,
+                }
+            return {
+                "plan": [],
+                "refusals": [],
+                "failed": [],
+                "counts": {
+                    "planned": 1, "restored": 0, "refused": 0, "nothing_to_do": False,
+                },
+                "dry_run": True,
+            }
+
+        with mock.patch(
+            "books.services.moves.revert_moves", side_effect=_refusing_revert
+        ):
+            resp = self.client.post(
+                self._run_url(), {"book_ids": str(book.id), "count": "1"}, follow=True
+            )
+        content = resp.content.decode()
+        self.assertIn(
+            "refusing: 1 rows refused, nothing changed, see the dry run", content
+        )
+        self.assertNotIn("undone", content)
+
+
+class MovesUndoEndToEndTests(_UndoViewBase):
+    def _movable_book(self, name, title):
+        # Give each book its own cover file so the cover moves as a verifiable
+        # companion (archived + hashed) rather than a synthetic keep-source copy
+        # whose row has no archive hash and would block the undo as
+        # "unverifiable".
+        book, src = self._make_book(name, title=title, author="Jane Doe")
+        cover = Path(self.temp_dir) / (Path(name).stem + ".cover.jpg")
+        cover.write_bytes(b"\xff\xd8\xff\xd9")
+        pf = book.primary_file
+        pf.cover_path = str(cover)
+        pf.save(update_fields=["cover_path"])
+        fm = book.finalmetadata
+        fm.final_cover_path = str(cover)
+        fm.save(update_fields=["final_cover_path"])
+        return book, src
+
+    def test_end_to_end_batch_undo(self):
+        b1, s1 = self._movable_book("e2e1.pdf", "E2E One")
+        b2, s2 = self._movable_book("e2e2.pdf", "E2E Two")
+        data1, data2 = s1.read_bytes(), s2.read_bytes()
+
+        started = start_move_job(2, run_in_thread=False)
+        self.assertNotIn("refusal", started)
+        run_move_job(started["job_id"])
+
+        # Both books really moved: sources gone, a single batch id in the journal.
+        rows = list(FileMove.objects.filter(book_id__in=[b1.id, b2.id]).order_by("pk"))
+        batch_ids = {r.batch_id for r in rows if r.batch_id}
+        self.assertEqual(len(batch_ids), 1)
+        batch_id = next(iter(batch_ids))
+        self.assertFalse(s1.exists())
+        self.assertFalse(s2.exists())
+
+        # The batch appears in the undo list, linked by its exact batch href.
+        listing = self.client.get(self._undo_url()).content.decode()
+        self.assertIn(batch_id, listing)
+        self.assertIn(f'href="{self._undo_url()}?batch={batch_id}"', listing)
+
+        # Open the dry run through the batch link and check the rows.
+        dry = self.client.get(self._undo_url(), {"batch": batch_id}).content.decode()
+        self.assertIn("E2E One", dry)
+        self.assertIn("E2E Two", dry)
+        m = re.search(r"Type the number of planned rows \((\d+)\)", dry)
+        self.assertIsNotNone(m)
+        planned = int(m.group(1))
+
+        # POST the undo with the typed count from the page.
+        targets = [r.target_path for r in rows if r.kind == FileMove.Kind.MAIN]
+        resp = self.client.post(
+            self._run_url(), {"batch": batch_id, "count": str(planned)}, follow=True
+        )
+        self.assertIn(f"undone {planned} of {planned} moves", resp.content.decode())
+
+        # Sources restored, targets gone.
+        self.assertTrue(s1.is_file())
+        self.assertTrue(s2.is_file())
+        self.assertEqual(s1.read_bytes(), data1)
+        self.assertEqual(s2.read_bytes(), data2)
+        for t in targets:
+            self.assertFalse(Path(t).exists())
 
 
 class MovesUndoAuthMethodTests(_UndoViewBase):
