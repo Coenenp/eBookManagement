@@ -289,8 +289,10 @@ def _display_title_and_author(book, author_cache):
     also uses for a reviewed author (``Last, First`` from the stored order,
     otherwise ``sort_name``), so the skipped and status tables agree with the
     target path.  ``author_cache`` maps a final author name to its resolved
-    order, so each distinct author is looked up at most once (one bulk pass for
-    the page, not one query per row).
+    order: each distinct name is resolved through ``author_file_as`` at most
+    once (one cached lookup per name, so at most one page of rows), not in a
+    single bulk query.  A co-authored book's resolved order can therefore
+    differ from the engine's stored order for the target path.
     """
     fm = book.finalmetadata if book is not None else None
     title = (fm.final_title if fm else None) or ""
