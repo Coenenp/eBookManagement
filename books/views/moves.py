@@ -15,7 +15,14 @@ from django.shortcuts import redirect, render
 from django.views.generic import View
 
 from books.services.move_jobs import current_job, job_status, request_stop, start_move_job
-from books.services.moves import MOVES_PAGE_LIMIT, plan_moves, plan_rows, status_view_data
+from books.services.moves import (
+    MOVES_PAGE_LIMIT,
+    plan_moves,
+    plan_rows,
+    status_view_data,
+    undo_moves,
+    undo_view_data,
+)
 
 
 class MovesPlanView(LoginRequiredMixin, View):
@@ -73,7 +80,13 @@ class _MoveActionView(LoginRequiredMixin, View):
             messages.error(request, result["refusal"])
         else:
             messages.success(request, result["message"])
+            for text in self._extra_errors(result):
+                messages.error(request, text)
         return redirect("books:moves_status")
+
+    def _extra_errors(self, result):  # pragma: no cover - abstract
+        """Extra error messages to send after a successful action (default none)."""
+        return []
 
     def _act(self, request):  # pragma: no cover - abstract
         raise NotImplementedError
@@ -98,3 +111,36 @@ class MovesStopView(_MoveActionView):
         if result.get("refusal"):
             return result
         return {"message": f"stop requested for {result['job_id']}"}
+
+
+class MovesUndoView(LoginRequiredMixin, View):
+    template_name = "books/moves/undo.html"
+    http_method_names = ["get"]  # GET only; anything else is 405.
+
+    def get(self, request):
+        data = undo_view_data(
+            batch=request.GET.get("batch", ""),
+            book_ids=request.GET.get("book_ids", ""),
+        )
+        data["page_title"] = "Undo Moves"
+        return render(request, self.template_name, data)
+
+
+class MovesUndoRunView(_MoveActionView):
+    def _act(self, request):
+        batch = request.POST.get("batch", "").strip() or None
+        book_ids = request.POST.get("book_ids", "").strip() or None
+        try:
+            typed = int(request.POST.get("count", ""))
+        except (TypeError, ValueError):
+            return {"refusal": "invalid count"}
+        return undo_moves(batch, book_ids, typed)
+
+    def _extra_errors(self, result):
+        return [
+            f"undo failed row {f['id']}: {f['reason']}"
+            for f in result.get("failed", [])
+        ] + [
+            f"undo refused {r['id']}: {r['reason']}"
+            for r in result.get("refusals", [])
+        ]

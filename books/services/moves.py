@@ -13,12 +13,13 @@ from pathlib import Path, PurePosixPath, PureWindowsPath
 from django.db.models import Case, Count, IntegerField, Max, Value, When
 
 from books.models import Book, FileMove
+from books.services.common import canonical_uuid
+from books.utils.authors import author_file_as
 from books.utils.renaming_engine import RenamingEngine, is_renamable
 from books.utils.safe_move import NeedsReview, safe_move_book
 from books.utils.safe_move.book import _cover_flag
 from books.utils.safe_move.recovery import _archive_matches, _archive_present, _revert_db
 from books.utils.safe_move.routine import _remove, _sha256
-from books.utils.surname_particles import sort_name
 
 # The moves plan page shows at most this many rows; the exact total is still
 # reported separately (see ``plan_moves``' ``count_total``).
@@ -280,17 +281,27 @@ def dry_run_report(plan):
     return {"planned": planned_out, "skipped": plan["skipped"] + dry_skips}
 
 
-def _display_title_and_author(fm):
-    """Return ``(title, author)`` for a book's ``FinalMetadata``.
+def _display_title_and_author(book, author_cache):
+    """Return ``(title, author)`` for a book.
 
-    ``title`` is the final title; ``author`` is the ``'Last, First'`` sort name
-    via :func:`books.utils.surname_particles.sort_name`, matching what the plan
-    page shows for its rows.  Pure (no queries) so a whole page of books can be
-    resolved from one bulk ``FinalMetadata`` lookup.
+    ``title`` is the final title; ``author`` is ``author_file_as(final_author)``
+    — the shared author-order function the renaming engine's ``${author.sortname}``
+    also uses for a reviewed author (``Last, First`` from the stored order,
+    otherwise ``sort_name``), so the skipped and status tables agree with the
+    target path.  ``author_cache`` maps a final author name to its resolved
+    order: each distinct name is resolved through ``author_file_as`` at most
+    once (one cached lookup per name, so at most one page of rows), not in a
+    single bulk query.  A co-authored book's resolved order can therefore
+    differ from the engine's stored order for the target path.
     """
+    fm = book.finalmetadata if book is not None else None
+    title = (fm.final_title if fm else None) or ""
     if fm is None:
-        return "", ""
-    return fm.final_title or "", sort_name(fm.final_author or "")
+        return title, ""
+    author = fm.final_author or ""
+    if author not in author_cache:
+        author_cache[author] = author_file_as(author) or ""
+    return title, author_cache[author]
 
 
 def plan_rows(plan, limit=MOVES_PAGE_LIMIT):
@@ -357,10 +368,10 @@ def plan_rows(plan, limit=MOVES_PAGE_LIMIT):
         )
 
     skipped_out = []
+    author_cache = {}
     for skip in skipped:
         book = books.get(skip["id"])
-        fm = book.finalmetadata if book is not None else None
-        title, author = _display_title_and_author(fm)
+        title, author = _display_title_and_author(book, author_cache)
         skipped_out.append(
             {"id": skip["id"], "reason": skip["reason"], "title": title, "author": author}
         )
@@ -521,11 +532,30 @@ def move_status(batch_id=None, limit=50):
         .values("id", "book_id", "state", "source_path", "target_path")
     )
 
+    # One entry per completed move batch (rows in pending_deletion/purged),
+    # newest first, so the undo page can offer each batch for a revert.
+    completed_batches = [
+        {
+            "batch_id": r["batch_id"],
+            "date": r["last"],
+            "count": r["n"],
+        }
+        for r in (
+            qs.filter(state__in=completed_states)
+            .exclude(batch_id="")
+            .order_by()
+            .values("batch_id")
+            .annotate(n=Count("id"), last=Max("created_at"))
+            .order_by("-last")
+        )
+    ]
+
     return {
         "counts_per_state": counts_per_state,
         "counts_per_batch": counts_per_batch,
         "review_rows": review_rows,
         "completed_rows": completed_rows,
+        "completed_batches": completed_batches,
     }
 
 
@@ -542,7 +572,7 @@ def status_view_data(batch_id=None, limit=50):
     row).  The splitting is done here from ``move_status``'s rows, so the view
     holds no query logic.
     """
-    from books.models import FinalMetadata
+    from books.models import Book
 
     status = move_status(batch_id=batch_id, limit=limit)
     counts_per_state = status["counts_per_state"]
@@ -564,14 +594,17 @@ def status_view_data(batch_id=None, limit=50):
     ]
 
     book_ids = [r["book_id"] for r in needs_review_rows + failed_rows + completed_rows]
-    fm_by_book = {
-        fm.book_id: fm for fm in FinalMetadata.objects.filter(book_id__in=book_ids)
+    books = {
+        b.id: b
+        for b in Book.objects.select_related("finalmetadata").filter(id__in=book_ids)
     }
+    author_cache = {}
 
     def _attach(rows):
         for row in rows:
-            fm = fm_by_book.get(row["book_id"])
-            row["title"], row["author"] = _display_title_and_author(fm)
+            row["title"], row["author"] = _display_title_and_author(
+                books.get(row["book_id"]), author_cache
+            )
         return rows
 
     needs_review_rows = _attach(needs_review_rows)
@@ -626,6 +659,15 @@ def _source_exists(row):
     return bool(row.archived_sha256) and _sha256(src) != row.archived_sha256
 
 
+def _source_changed(row):
+    """True when a keep-source row's source is missing or no longer hashes to
+    ``original_sha256`` (deleting the target would remove the only copy)."""
+    src = Path(row.source_path)
+    if not src.is_file():
+        return True
+    return bool(row.original_sha256) and _sha256(src) != row.original_sha256
+
+
 def revert_moves(batch_id=None, book_ids=None, execute=False):
     """Revert completed moves back to their archived originals.
 
@@ -635,6 +677,9 @@ def revert_moves(batch_id=None, book_ids=None, execute=False):
     are ignored, and every selected row must pass all of the following checks —
     otherwise the whole revert is refused and nothing changes:
 
+    * ``unverifiable`` — the row has no ``new_sha256``; or ``archived_path`` is
+      set and ``archived_sha256`` is empty; or ``archived_path`` is empty and
+      ``original_sha256`` is empty (a keep-source row that cannot be verified).
     * ``archive-missing`` — the archived original is missing.
     * ``archive-hash-mismatch`` — the archive no longer hashes to the journal.
     * ``target-modified`` — the target still exists and no longer matches
@@ -642,6 +687,9 @@ def revert_moves(batch_id=None, book_ids=None, execute=False):
     * ``source-exists`` — the source already exists with different content than
       the archive (a source with the same hash is fine, so a rerun after a
       partial failure continues).
+    * ``source-changed`` — a keep-source row (empty ``archived_path``) whose
+      source is missing or no longer hashes to ``original_sha256``; deleting the
+      target would remove the only verified copy.
 
     With ``execute=False`` (the default) the plan, the refusals and the counts
     are returned and nothing on disk or in the database changes. With
@@ -650,7 +698,10 @@ def revert_moves(batch_id=None, book_ids=None, execute=False):
     removed, the ``BookFile``/``FinalMetadata`` paths are reset from
     ``previous_paths`` (via the shared safe-move ``_revert_db``) and the row is
     set ``rolled_back``, along with every journal row with the same move
-    identity (the deduplicated duplicates). Re-running on already-rolled-back
+    identity (the deduplicated duplicates). A keep-source row (empty
+    ``archived_path``) skips the archive restore: its source stays in place and
+    only its target is deleted (the DB paths are still reset with ``_revert_db``).
+    Re-running on already-rolled-back
     rows reports nothing to do. An exception during one row's revert is caught:
     that row is reported in ``failed``, stays ``pending_deletion``, and the run
     stops there (already-reverted rows stay reverted).
@@ -695,12 +746,25 @@ def revert_moves(batch_id=None, book_ids=None, execute=False):
         for row in rows
     ]
 
-    # Refuse the whole revert when any archive is missing or hashes wrong, a
-    # target was modified in place, or a source has reappeared with different
-    # content.
+    # Refuse the whole revert when a row has no archive/new hash to verify
+    # against, any archive is missing or hashes wrong, a target was modified in
+    # place, or a source has reappeared with different content.
     refusals = []
     for row in rows:
-        if not _archive_present(row):
+        if (
+            not row.new_sha256
+            or (row.archived_path and not row.archived_sha256)
+            or (not row.archived_path and not row.original_sha256)
+        ):
+            refusals.append({"id": row.id, "reason": "unverifiable"})
+        elif not row.archived_path:
+            # Keep-source row: no archive was ever written, so skip the archive
+            # checks; the source must still verify, then the target check runs.
+            if _source_changed(row):
+                refusals.append({"id": row.id, "reason": "source-changed"})
+            elif _target_modified(row):
+                refusals.append({"id": row.id, "reason": "target-modified"})
+        elif not _archive_present(row):
             refusals.append({"id": row.id, "reason": "archive-missing"})
         elif not _archive_matches(row):
             refusals.append({"id": row.id, "reason": "archive-hash-mismatch"})
@@ -728,10 +792,14 @@ def revert_moves(batch_id=None, book_ids=None, execute=False):
     cleanup = []  # (target_parent, scan_folder_root) for empty-folder removal
     for row in rows:
         try:
-            src = Path(row.source_path)
-            src.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(row.archived_path, str(src))  # restore the archived original
-            _remove(row.target_path)  # delete the moved file
+            if row.archived_path:
+                # Restore the archived original to the (empty) source path.
+                src = Path(row.source_path)
+                src.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(row.archived_path, str(src))
+            # A keep-source row (empty archived_path) has no archive copy: its
+            # source stays in place, so only the moved target is deleted.
+            _remove(row.target_path)
             _revert_db(row)  # reset BookFile/FinalMetadata paths from previous_paths
             # Roll back this row and every journal row with the same move
             # identity (the deduplicated duplicates) so a re-run finds nothing.
@@ -757,3 +825,150 @@ def revert_moves(batch_id=None, book_ids=None, execute=False):
             _remove_empty_dirs(parent, stop)
 
     return {"plan": plan, "refusals": refusals, "failed": failed, "counts": counts, "dry_run": False}
+
+
+def _parse_undo_selection(batch, book_ids):
+    """Parse and validate an undo selection; return ``(batch_id, book_ids, error)``.
+
+    ``batch`` is a raw batch id string and ``book_ids`` a raw comma separated
+    string (both optional).  A batch id must be the canonical lowercase uuid
+    form; a book ids list must be whole numbers and at most ``MOVES_PAGE_LIMIT``
+    ids; at least one of the two must be present.  On any failure the returned
+    ``error`` is True and the first two values are ``None``.
+    """
+    batch_id = (batch or "").strip() or None
+    raw_ids = (book_ids or "").strip() or None
+
+    if batch_id is not None:
+        canonical = canonical_uuid(batch_id)
+        if canonical is None or canonical != batch_id:
+            return None, None, True
+
+    parsed_ids = None
+    if raw_ids is not None:
+        parts = [p.strip() for p in raw_ids.split(",") if p.strip()]
+        if not parts or any(not p.isdigit() for p in parts):
+            return None, None, True
+        parsed_ids = [int(p) for p in parts]
+        if len(parsed_ids) > MOVES_PAGE_LIMIT:
+            return None, None, True
+
+    if batch_id is None and parsed_ids is None:
+        return None, None, True
+
+    return batch_id, parsed_ids, False
+
+
+def _undo_plan_rows(plan):
+    """One display dict per revert plan row, with title and author resolved via
+    a single bulk ``Book``/``FinalMetadata`` lookup (not one query per row)."""
+    from books.models import Book
+
+    book_ids = [e["book_id"] for e in plan]
+    books = {
+        b.id: b
+        for b in Book.objects.select_related("finalmetadata").filter(id__in=book_ids)
+    }
+    author_cache = {}
+    rows = []
+    for e in plan:
+        book = books.get(e["book_id"])
+        title, author = _display_title_and_author(book, author_cache)
+        rows.append(
+            {
+                "id": e["id"],
+                "book_id": e["book_id"],
+                "title": title,
+                "author": author,
+                "source_path": e["source_path"],
+                "target_path": e["target_path"],
+                "archived_path": e["archived_path"],
+            }
+        )
+    return rows
+
+
+def undo_view_data(batch=None, book_ids=None):
+    """The undo page's data: the completed batches and, when a selection is
+    given and valid, the dry-run plan and refusals of ``revert_moves`` as
+    display rows.  Writes nothing."""
+    from books.services.move_jobs import current_job
+
+    status = move_status()
+    data = {
+        "batches": status["completed_batches"],
+        "batch_id": None,
+        "book_ids": None,
+        "selection_error": None,
+        "rows": [],
+        "refusals": [],
+        "counts": None,
+        "job": current_job(),
+    }
+
+    if not (batch or "").strip() and not (book_ids or "").strip():
+        return data
+
+    batch_id, parsed_ids, error = _parse_undo_selection(batch, book_ids)
+    if error:
+        data["selection_error"] = "refusing: invalid selection"
+        return data
+
+    data["batch_id"] = batch_id
+    data["book_ids"] = parsed_ids
+    result = revert_moves(batch_id=batch_id, book_ids=parsed_ids, execute=False)
+    data["counts"] = result["counts"]
+    data["refusals"] = [
+        {"id": r["id"], "reason": r["reason"]} for r in result["refusals"]
+    ]
+    data["rows"] = _undo_plan_rows(result["plan"])
+    return data
+
+
+def undo_moves(batch_id=None, book_ids=None, typed_count=None):
+    """Undo a selection of completed moves (the POST action of the undo page).
+
+    Recomputes the dry run at POST time and refuses (changing nothing) with
+    ``refusing: invalid selection``, ``refusing: nothing to undo``,
+    ``refusing: N rows refused, nothing changed, see the dry run``,
+    ``refusing: typed X, undo plans Y`` or ``refusing: a move run is in
+    progress``.  A dry run with any refused row blocks the undo (before the
+    typed count is checked) and never calls ``revert_moves(execute=True)``.
+    When the execute still refuses every row (a change between the dry run and
+    the execute), the refusal is returned with the same text pattern rather
+    than a success.  Otherwise the revert runs and returns ``undone R of P
+    moves`` (R restored, P planned) plus the failed rows and refusals.  The
+    single implementation of the revert is :func:`revert_moves` (the same
+    function the command calls).
+    """
+    from books.services.move_jobs import current_job
+
+    batch_id, book_ids, error = _parse_undo_selection(batch_id, book_ids)
+    if error:
+        return {"refusal": "refusing: invalid selection"}
+
+    if current_job() is not None:
+        return {"refusal": "refusing: a move run is in progress"}
+
+    dry = revert_moves(batch_id=batch_id, book_ids=book_ids, execute=False)
+    planned = dry["counts"]["planned"]
+    refused = dry["counts"]["refused"]
+    if planned == 0:
+        return {"refusal": "refusing: nothing to undo"}
+    if refused:
+        return {"refusal": f"refusing: {refused} rows refused, nothing changed, see the dry run"}
+    if typed_count != planned:
+        return {"refusal": f"refusing: typed {typed_count}, undo plans {planned}"}
+
+    result = revert_moves(batch_id=batch_id, book_ids=book_ids, execute=True)
+    restored = result["counts"]["restored"]
+    refused = result["counts"]["refused"]
+    if restored == 0 and refused:
+        return {"refusal": f"refusing: {refused} rows refused, nothing changed, see the dry run"}
+    return {
+        "message": f"undone {restored} of {planned} moves",
+        "restored": restored,
+        "failed": result["failed"],
+        "refusals": result["refusals"],
+        "planned": planned,
+    }

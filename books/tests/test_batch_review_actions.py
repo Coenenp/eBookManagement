@@ -429,6 +429,39 @@ class HeldIdsTests(_BatchBase):
         self.assertFalse(b1.finalmetadata.is_reviewed)
         self.assertTrue(b2.finalmetadata.is_reviewed)
 
+    def test_applied_page_shows_original_hold_reason(self):
+        # (e) a book held through another batch keeps its original reason on
+        # the applied page, not the generic 'held' marker apply_reviewed passes.
+        b1 = self._make_book("or1", "Orig Reason One", "Jane Doe")
+        b2 = self._make_book("or2", "Orig Reason Two", "John Smith")
+        self._make_book("or3", "Orig Reason Three", "Mary Jane")
+        self._make_book("or4", "Orig Reason Four", "Sam Smith")
+        mpath, _ = self._prepare()
+        add_holds([b1.id], self.manifest_dir, "bad cover")
+
+        result = apply_reviewed(str(mpath), 3)
+        self.assertNotIn("refusal", result)
+
+        rows = batch_rows(mpath)
+        by_id = {r["id"]: r for r in rows}
+        self.assertTrue(by_id[b1.id]["held"])
+        self.assertEqual(by_id[b1.id]["hold_reason"], "bad cover")
+
+    def test_unhold_then_rehold_shows_new_reason(self):
+        # An unhold drops the id's line from rejected_ids.txt, so a later rehold
+        # writes a fresh first line; _read_holds_reasons keeps the first reason
+        # per id, so batch_rows shows the new reason, not the stale one.
+        b1 = self._make_book("uh1", "Unhold One", "Jane Doe")
+        mpath, _ = self._prepare()
+        add_holds([b1.id], self.manifest_dir, "bad cover")
+        remove_holds([b1.id], str(mpath))
+        add_holds([b1.id], self.manifest_dir, "wrong title")
+
+        rows = batch_rows(mpath)
+        by_id = {r["id"]: r for r in rows}
+        self.assertTrue(by_id[b1.id]["held"])
+        self.assertEqual(by_id[b1.id]["hold_reason"], "wrong title")
+
 
 class BlockedStateTests(_BatchBase):
     """A pending book whose current criteria flag is not None is 'blocked'."""
