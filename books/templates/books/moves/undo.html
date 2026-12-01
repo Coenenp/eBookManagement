@@ -57,7 +57,7 @@
                 <tr>
                     <td class="item-name" data-label="Title">{{ row.title }}</td>
                     <td data-label="Author">{{ row.author }}</td>
-                    <td data-label="Restore">{{ row.source_path }} &larr; {{ row.archived_path }}</td>
+                    <td data-label="Restore">{% if row.archived_path %}{{ row.source_path }} &larr; {{ row.archived_path }}{% else %}kept in place (no archive){% endif %}</td>
                     <td data-label="Delete">{{ row.target_path }}</td>
                 </tr>
                 {% endfor %}

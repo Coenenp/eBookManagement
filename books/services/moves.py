@@ -659,6 +659,15 @@ def _source_exists(row):
     return bool(row.archived_sha256) and _sha256(src) != row.archived_sha256
 
 
+def _source_changed(row):
+    """True when a keep-source row's source is missing or no longer hashes to
+    ``original_sha256`` (deleting the target would remove the only copy)."""
+    src = Path(row.source_path)
+    if not src.is_file():
+        return True
+    return bool(row.original_sha256) and _sha256(src) != row.original_sha256
+
+
 def revert_moves(batch_id=None, book_ids=None, execute=False):
     """Revert completed moves back to their archived originals.
 
@@ -668,8 +677,9 @@ def revert_moves(batch_id=None, book_ids=None, execute=False):
     are ignored, and every selected row must pass all of the following checks —
     otherwise the whole revert is refused and nothing changes:
 
-    * ``unverifiable`` — the row has no ``new_sha256`` or ``archived_sha256``,
-      so the revert cannot verify either the moved file or the archive.
+    * ``unverifiable`` — the row has no ``new_sha256``; or ``archived_path`` is
+      set and ``archived_sha256`` is empty; or ``archived_path`` is empty and
+      ``original_sha256`` is empty (a keep-source row that cannot be verified).
     * ``archive-missing`` — the archived original is missing.
     * ``archive-hash-mismatch`` — the archive no longer hashes to the journal.
     * ``target-modified`` — the target still exists and no longer matches
@@ -677,6 +687,9 @@ def revert_moves(batch_id=None, book_ids=None, execute=False):
     * ``source-exists`` — the source already exists with different content than
       the archive (a source with the same hash is fine, so a rerun after a
       partial failure continues).
+    * ``source-changed`` — a keep-source row (empty ``archived_path``) whose
+      source is missing or no longer hashes to ``original_sha256``; deleting the
+      target would remove the only verified copy.
 
     With ``execute=False`` (the default) the plan, the refusals and the counts
     are returned and nothing on disk or in the database changes. With
@@ -685,7 +698,10 @@ def revert_moves(batch_id=None, book_ids=None, execute=False):
     removed, the ``BookFile``/``FinalMetadata`` paths are reset from
     ``previous_paths`` (via the shared safe-move ``_revert_db``) and the row is
     set ``rolled_back``, along with every journal row with the same move
-    identity (the deduplicated duplicates). Re-running on already-rolled-back
+    identity (the deduplicated duplicates). A keep-source row (empty
+    ``archived_path``) skips the archive restore: its source stays in place and
+    only its target is deleted (the DB paths are still reset with ``_revert_db``).
+    Re-running on already-rolled-back
     rows reports nothing to do. An exception during one row's revert is caught:
     that row is reported in ``failed``, stays ``pending_deletion``, and the run
     stops there (already-reverted rows stay reverted).
@@ -735,8 +751,19 @@ def revert_moves(batch_id=None, book_ids=None, execute=False):
     # place, or a source has reappeared with different content.
     refusals = []
     for row in rows:
-        if not row.new_sha256 or not row.archived_sha256:
+        if (
+            not row.new_sha256
+            or (row.archived_path and not row.archived_sha256)
+            or (not row.archived_path and not row.original_sha256)
+        ):
             refusals.append({"id": row.id, "reason": "unverifiable"})
+        elif not row.archived_path:
+            # Keep-source row: no archive was ever written, so skip the archive
+            # checks; the source must still verify, then the target check runs.
+            if _source_changed(row):
+                refusals.append({"id": row.id, "reason": "source-changed"})
+            elif _target_modified(row):
+                refusals.append({"id": row.id, "reason": "target-modified"})
         elif not _archive_present(row):
             refusals.append({"id": row.id, "reason": "archive-missing"})
         elif not _archive_matches(row):
@@ -765,10 +792,14 @@ def revert_moves(batch_id=None, book_ids=None, execute=False):
     cleanup = []  # (target_parent, scan_folder_root) for empty-folder removal
     for row in rows:
         try:
-            src = Path(row.source_path)
-            src.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(row.archived_path, str(src))  # restore the archived original
-            _remove(row.target_path)  # delete the moved file
+            if row.archived_path:
+                # Restore the archived original to the (empty) source path.
+                src = Path(row.source_path)
+                src.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(row.archived_path, str(src))
+            # A keep-source row (empty archived_path) has no archive copy: its
+            # source stays in place, so only the moved target is deleted.
+            _remove(row.target_path)
             _revert_db(row)  # reset BookFile/FinalMetadata paths from previous_paths
             # Roll back this row and every journal row with the same move
             # identity (the deduplicated duplicates) so a re-run finds nothing.

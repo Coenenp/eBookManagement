@@ -376,6 +376,72 @@ class MovesUndoEndToEndTests(_UndoViewBase):
         for t in targets:
             self.assertFalse(Path(t).exists())
 
+    def test_end_to_end_undo_without_cover(self):
+        # Two books WITHOUT their own cover file (the plain _make_book setup, no
+        # cover fixture): each cover is synthesized as a keep-source companion
+        # whose journal row has no archive by design, so the undo must verify it
+        # by new_sha256 alone, delete the synthetic cover target, and leave the
+        # synthetic cover source in place.
+        b1, s1 = self._make_book("nocov1.pdf", title="No Cov One", author="Jane Doe")
+        b2, s2 = self._make_book("nocov2.pdf", title="No Cov Two", author="Jane Doe")
+        data1, data2 = s1.read_bytes(), s2.read_bytes()
+
+        started = start_move_job(2, run_in_thread=False)
+        self.assertNotIn("refusal", started)
+        run_move_job(started["job_id"])
+
+        rows = list(FileMove.objects.filter(book_id__in=[b1.id, b2.id]).order_by("pk"))
+        batch_ids = {r.batch_id for r in rows if r.batch_id}
+        self.assertEqual(len(batch_ids), 1)
+        batch_id = next(iter(batch_ids))
+        self.assertFalse(s1.exists())
+        self.assertFalse(s2.exists())
+
+        # The synthesized cover is a keep-source companion: no archive, and its
+        # source (the curated cache file) is never moved or deleted. Capture it
+        # so the undo can prove it survived unchanged.
+        cover_rows = [
+            r for r in rows
+            if r.kind == FileMove.Kind.COMPANION
+            and r.db_field == FileMove.DBField.COVER_PATH
+        ]
+        self.assertTrue(cover_rows, "expected a synthesized cover companion row")
+        for r in cover_rows:
+            self.assertEqual(r.archived_path, "")
+        cover_sources = {r.source_path for r in cover_rows}
+        cover_before = {p: Path(p).read_bytes() for p in cover_sources}
+
+        listing = self.client.get(self._undo_url()).content.decode()
+        self.assertIn(batch_id, listing)
+
+        dry = self.client.get(self._undo_url(), {"batch": batch_id}).content.decode()
+        self.assertIn("refusals 0", dry)
+        # The keep-source cover rows render "kept in place (no archive)" and no
+        # dangling "&larr;" with an empty archive path.
+        self.assertIn("kept in place (no archive)", dry)
+        self.assertNotIn("&larr; </td>", dry)
+        m = re.search(r"Type the number of planned rows \((\d+)\)", dry)
+        self.assertIsNotNone(m)
+        planned = int(m.group(1))
+        self.assertEqual(planned, len(rows))
+
+        resp = self.client.post(
+            self._run_url(), {"batch": batch_id, "count": str(planned)}, follow=True
+        )
+        self.assertIn(f"undone {planned} of {planned} moves", resp.content.decode())
+
+        # Main sources restored, every target gone (including the synthetic
+        # cover target), and the synthetic cover source still in place unchanged.
+        self.assertTrue(s1.is_file())
+        self.assertTrue(s2.is_file())
+        self.assertEqual(s1.read_bytes(), data1)
+        self.assertEqual(s2.read_bytes(), data2)
+        for r in rows:
+            self.assertFalse(Path(r.target_path).exists(), r.target_path)
+        for p, before in cover_before.items():
+            self.assertTrue(Path(p).is_file(), p)
+            self.assertEqual(Path(p).read_bytes(), before, p)
+
 
 class MovesUndoAuthMethodTests(_UndoViewBase):
     def test_get_on_run_url_405(self):
