@@ -447,6 +447,21 @@ class HeldIdsTests(_BatchBase):
         self.assertTrue(by_id[b1.id]["held"])
         self.assertEqual(by_id[b1.id]["hold_reason"], "bad cover")
 
+    def test_unhold_then_rehold_shows_new_reason(self):
+        # An unhold drops the id's line from rejected_ids.txt, so a later rehold
+        # writes a fresh first line; _read_holds_reasons keeps the first reason
+        # per id, so batch_rows shows the new reason, not the stale one.
+        b1 = self._make_book("uh1", "Unhold One", "Jane Doe")
+        mpath, _ = self._prepare()
+        add_holds([b1.id], self.manifest_dir, "bad cover")
+        remove_holds([b1.id], str(mpath))
+        add_holds([b1.id], self.manifest_dir, "wrong title")
+
+        rows = batch_rows(mpath)
+        by_id = {r["id"]: r for r in rows}
+        self.assertTrue(by_id[b1.id]["held"])
+        self.assertEqual(by_id[b1.id]["hold_reason"], "wrong title")
+
 
 class BlockedStateTests(_BatchBase):
     """A pending book whose current criteria flag is not None is 'blocked'."""
