@@ -14,6 +14,7 @@ from django.db.models import Case, Count, IntegerField, Max, Value, When
 
 from books.models import Book, FileMove
 from books.services.common import canonical_uuid
+from books.utils.authors import author_file_as
 from books.utils.renaming_engine import RenamingEngine, is_renamable
 from books.utils.safe_move import NeedsReview, safe_move_book
 from books.utils.safe_move.book import _cover_flag
@@ -280,21 +281,25 @@ def dry_run_report(plan):
     return {"planned": planned_out, "skipped": plan["skipped"] + dry_skips}
 
 
-def _display_title_and_author(book, engine):
+def _display_title_and_author(book, author_cache):
     """Return ``(title, author)`` for a book.
 
-    ``title`` is the final title; ``author`` is the renaming engine's sort
-    form (:meth:`RenamingEngine._get_author_sortname`) — the same order the
-    target path uses — so the skipped and status tables agree with the plan
-    rows.  ``engine`` is one shared ``RenamingEngine`` for the page, so each
-    distinct author is resolved at most once.
+    ``title`` is the final title; ``author`` is ``author_file_as(final_author)``
+    — the shared author-order function the renaming engine's ``${author.sortname}``
+    also uses for a reviewed author (``Last, First`` from the stored order,
+    otherwise ``sort_name``), so the skipped and status tables agree with the
+    target path.  ``author_cache`` maps a final author name to its resolved
+    order, so each distinct author is looked up at most once (one bulk pass for
+    the page, not one query per row).
     """
     fm = book.finalmetadata if book is not None else None
     title = (fm.final_title if fm else None) or ""
-    if book is None:
+    if fm is None:
         return title, ""
-    engine.current_book = book
-    return title, engine._get_author_sortname() or ""
+    author = fm.final_author or ""
+    if author not in author_cache:
+        author_cache[author] = author_file_as(author) or ""
+    return title, author_cache[author]
 
 
 def plan_rows(plan, limit=MOVES_PAGE_LIMIT):
@@ -325,7 +330,6 @@ def plan_rows(plan, limit=MOVES_PAGE_LIMIT):
     books = {
         b.id: b
         for b in Book.objects.select_related("finalmetadata", "scan_folder")
-        .prefetch_related("author_relationships__author", "author_relationships__source")
         .filter(id__in=book_ids)
     }
 
@@ -362,9 +366,10 @@ def plan_rows(plan, limit=MOVES_PAGE_LIMIT):
         )
 
     skipped_out = []
+    author_cache = {}
     for skip in skipped:
         book = books.get(skip["id"])
-        title, author = _display_title_and_author(book, engine)
+        title, author = _display_title_and_author(book, author_cache)
         skipped_out.append(
             {"id": skip["id"], "reason": skip["reason"], "title": title, "author": author}
         )
@@ -566,7 +571,6 @@ def status_view_data(batch_id=None, limit=50):
     holds no query logic.
     """
     from books.models import Book
-    from books.utils.renaming_engine import RenamingEngine
 
     status = move_status(batch_id=batch_id, limit=limit)
     counts_per_state = status["counts_per_state"]
@@ -590,16 +594,14 @@ def status_view_data(batch_id=None, limit=50):
     book_ids = [r["book_id"] for r in needs_review_rows + failed_rows + completed_rows]
     books = {
         b.id: b
-        for b in Book.objects.select_related("finalmetadata")
-        .prefetch_related("author_relationships__author", "author_relationships__source")
-        .filter(id__in=book_ids)
+        for b in Book.objects.select_related("finalmetadata").filter(id__in=book_ids)
     }
-    engine = RenamingEngine()
+    author_cache = {}
 
     def _attach(rows):
         for row in rows:
             row["title"], row["author"] = _display_title_and_author(
-                books.get(row["book_id"]), engine
+                books.get(row["book_id"]), author_cache
             )
         return rows
 
@@ -828,20 +830,17 @@ def _undo_plan_rows(plan):
     """One display dict per revert plan row, with title and author resolved via
     a single bulk ``Book``/``FinalMetadata`` lookup (not one query per row)."""
     from books.models import Book
-    from books.utils.renaming_engine import RenamingEngine
 
     book_ids = [e["book_id"] for e in plan]
     books = {
         b.id: b
-        for b in Book.objects.select_related("finalmetadata")
-        .prefetch_related("author_relationships__author", "author_relationships__source")
-        .filter(id__in=book_ids)
+        for b in Book.objects.select_related("finalmetadata").filter(id__in=book_ids)
     }
-    engine = RenamingEngine()
+    author_cache = {}
     rows = []
     for e in plan:
         book = books.get(e["book_id"])
-        title, author = _display_title_and_author(book, engine)
+        title, author = _display_title_and_author(book, author_cache)
         rows.append(
             {
                 "id": e["id"],
