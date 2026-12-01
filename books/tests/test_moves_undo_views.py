@@ -331,10 +331,43 @@ class MovesUndoEndToEndTests(_UndoViewBase):
         fm.save(update_fields=["final_cover_path"])
         return book, src
 
+    def _db_state(self, book):
+        """Capture the BookFile/FinalMetadata fields that ``_revert_db`` resets.
+
+        Exactly the fields ``_revert_db`` writes back from ``previous_paths``:
+        ``file_path`` / ``cover_path`` / ``opf_path`` on BookFile and
+        ``final_path`` / ``is_renamed`` on FinalMetadata. ``opf_path`` is
+        captured but never asserted below: a PDF move never creates an OPF
+        companion, so there is nothing for ``_revert_db`` to restore there.
+        """
+        pf = book.primary_file
+        fm = book.finalmetadata
+        return {
+            "file_path": pf.file_path,
+            "cover_path": pf.cover_path,
+            "opf_path": pf.opf_path,
+            "final_path": fm.final_path,
+            "is_renamed": fm.is_renamed,
+        }
+
+    def _assert_db_state_restored(self, book, before):
+        """Refresh from the DB and assert every move-changed field is back."""
+        pf = book.primary_file
+        pf.refresh_from_db()
+        fm = book.finalmetadata
+        fm.refresh_from_db()
+        # opf_path is deliberately not asserted: the move never changes it for a
+        # PDF book, and asserting it would test a field the move never touched.
+        self.assertEqual(pf.file_path, before["file_path"], "file_path not restored")
+        self.assertEqual(pf.cover_path, before["cover_path"], "cover_path not restored")
+        self.assertEqual(fm.final_path, before["final_path"], "final_path not restored")
+        self.assertEqual(fm.is_renamed, before["is_renamed"], "is_renamed not restored")
+
     def test_end_to_end_batch_undo(self):
         b1, s1 = self._movable_book("e2e1.pdf", "E2E One")
         b2, s2 = self._movable_book("e2e2.pdf", "E2E Two")
         data1, data2 = s1.read_bytes(), s2.read_bytes()
+        db_before = {b1.id: self._db_state(b1), b2.id: self._db_state(b2)}
 
         started = start_move_job(2, run_in_thread=False)
         self.assertNotIn("refusal", started)
@@ -376,6 +409,10 @@ class MovesUndoEndToEndTests(_UndoViewBase):
         for t in targets:
             self.assertFalse(Path(t).exists())
 
+        # Part H: every field the move changed is back in the database.
+        for b in (b1, b2):
+            self._assert_db_state_restored(b, db_before[b.id])
+
     def test_end_to_end_undo_without_cover(self):
         # Two books WITHOUT their own cover file (the plain _make_book setup, no
         # cover fixture): each cover is synthesized as a keep-source companion
@@ -385,6 +422,7 @@ class MovesUndoEndToEndTests(_UndoViewBase):
         b1, s1 = self._make_book("nocov1.pdf", title="No Cov One", author="Jane Doe")
         b2, s2 = self._make_book("nocov2.pdf", title="No Cov Two", author="Jane Doe")
         data1, data2 = s1.read_bytes(), s2.read_bytes()
+        db_before = {b1.id: self._db_state(b1), b2.id: self._db_state(b2)}
 
         started = start_move_job(2, run_in_thread=False)
         self.assertNotIn("refusal", started)
@@ -441,6 +479,10 @@ class MovesUndoEndToEndTests(_UndoViewBase):
         for p, before in cover_before.items():
             self.assertTrue(Path(p).is_file(), p)
             self.assertEqual(Path(p).read_bytes(), before, p)
+
+        # Part H: every field the move changed is back in the database.
+        for b in (b1, b2):
+            self._assert_db_state_restored(b, db_before[b.id])
 
 
 class MovesUndoAuthMethodTests(_UndoViewBase):
