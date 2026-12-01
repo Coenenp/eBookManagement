@@ -8,6 +8,7 @@ import tempfile
 import time
 import uuid
 from pathlib import Path
+from unittest import mock
 
 from django.contrib.auth import get_user_model
 from django.test import TestCase
@@ -15,6 +16,7 @@ from django.test import TestCase
 from books.services.batches import (
     apply_batch,
     batch_rows,
+    held_ids as _real_held_ids,
     list_batches,
     reject_books,
     select_batch,
@@ -245,6 +247,18 @@ class ListBatchesTests(_BatchBase):
     def test_list_batches_skips_non_manifest_json(self):
         (self.manifest_dir / "not_a_manifest.json").write_text('{"foo": "bar"}')
         self.assertEqual(list_batches(manifest_dir=self.manifest_dir), [])
+
+    def test_list_batches_calls_held_ids_once_per_batch(self):
+        a = str(uuid.uuid4())
+        b = str(uuid.uuid4())
+        self._write_manifest(a, [1, 2, 3])
+        self._write_manifest(b, [4, 5])
+        with mock.patch(
+            "books.services.batches.held_ids", wraps=_real_held_ids
+        ) as spied:
+            batches = list_batches(manifest_dir=self.manifest_dir)
+        self.assertEqual(len(batches), 2)
+        self.assertEqual(spied.call_count, 2)  # one per batch, not one per id
 
 
 class BatchViewTests(_BatchBase):

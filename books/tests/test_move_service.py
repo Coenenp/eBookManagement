@@ -8,8 +8,15 @@ from pathlib import Path
 from django.core.management import call_command
 from django.test import TestCase
 
-from books.models import FileMove, FinalMetadata
-from books.services.moves import dry_run_report, move_status, plan_moves, run_moves
+from books.models import Author, FileMove, FinalMetadata
+from books.services.moves import (
+    dry_run_report,
+    move_status,
+    plan_moves,
+    plan_rows,
+    run_moves,
+    status_view_data,
+)
 from books.tests.test_helpers import create_test_book_with_file, create_test_scan_folder
 
 
@@ -130,6 +137,52 @@ class MoveServiceParityTests(TestCase):
         self.assertEqual(len(plan["planned"]), 1)
         self.assertEqual(plan["planned"][0]["id"], book.id)
         self.assertEqual(plan["skipped"], [])
+
+    def _reviewed_author(self, name, first, last):
+        Author.objects.create(
+            name=name, first_name=first, last_name=last, is_reviewed=True
+        )
+
+    def test_skipped_table_author_uses_renaming_engine_order(self):
+        # sort_name("Gabriel Garcia Marquez") == "Marquez, Gabriel Garcia"; the
+        # renaming engine's reviewed-author order is "Garcia Marquez, Gabriel".
+        temp_dir, scan_folder = self._new_folder()
+        book, _ = self._make_book(temp_dir, scan_folder, "ggm.pdf")
+        fm = book.finalmetadata
+        fm.final_author = "Gabriel Garcia Marquez"
+        fm.save(update_fields=["final_author"])
+        self._reviewed_author("Gabriel Garcia Marquez", "Gabriel", "Garcia Marquez")
+        FileMove.objects.create(
+            book=book,
+            kind=FileMove.Kind.MAIN,
+            db_field=FileMove.DBField.FILE_PATH,
+            source_path=str(book.file_path),
+            target_path=str(Path(temp_dir) / "Approved" / "ggm.pdf"),
+            state=FileMove.State.PENDING_DELETION,
+        )
+        data = plan_rows(plan_moves(count_total=True))
+        skipped = next(s for s in data["skipped"] if s["id"] == book.id)
+        self.assertEqual(skipped["author"], "Garcia Marquez, Gabriel")
+
+    def test_status_table_author_uses_renaming_engine_order(self):
+        temp_dir, scan_folder = self._new_folder()
+        book, _ = self._make_book(temp_dir, scan_folder, "ggm2.pdf")
+        fm = book.finalmetadata
+        fm.final_author = "Gabriel Garcia Marquez"
+        fm.save(update_fields=["final_author"])
+        self._reviewed_author("Gabriel Garcia Marquez", "Gabriel", "Garcia Marquez")
+        FileMove.objects.create(
+            book=book,
+            kind=FileMove.Kind.MAIN,
+            db_field=FileMove.DBField.FILE_PATH,
+            source_path="/tmp/a",
+            target_path="/tmp/b",
+            archived_path="/tmp/c",
+            state=FileMove.State.PENDING_DELETION,
+        )
+        data = status_view_data()
+        self.assertEqual(len(data["completed_rows"]), 1)
+        self.assertEqual(data["completed_rows"][0]["author"], "Garcia Marquez, Gabriel")
 
 
 class MoveStatusTests(TestCase):

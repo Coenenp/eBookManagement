@@ -675,7 +675,13 @@ def _path_tail(source_path):
 
 
 def _read_holds_reasons(manifest_dir):
-    """Read ``rejected_ids.txt`` as ``{id: reason}`` (id only -> empty reason)."""
+    """Read ``rejected_ids.txt`` as ``{id: reason}`` (id only -> empty reason).
+
+    ``add_holds`` appends, and ``apply_reviewed`` appends a generic ``held``
+    line after a book was already held through another batch.  The first line
+    for an id is therefore its original reason; later duplicate lines (the
+    ``held`` marker) must not overwrite it, so this keeps the first.
+    """
     path = Path(manifest_dir) / "rejected_ids.txt"
     if not path.exists():
         return {}
@@ -687,7 +693,7 @@ def _read_holds_reasons(manifest_dir):
             col_id, col_reason = line, ""
         col_id = col_id.strip()
         if col_id.isdigit():
-            reasons[int(col_id)] = col_reason
+            reasons.setdefault(int(col_id), col_reason)
     return reasons
 
 
@@ -772,7 +778,9 @@ def batch_rows(manifest_path, targets=None, ctx=None):
 
         held = bid in held_set
         hold_reason = None
-        if str(bid) in excluded:
+        # The generic 'held' marker (apply_reviewed's exclude reason) is not a
+        # real reason: fall back to the original reason in the holds file.
+        if str(bid) in excluded and excluded[str(bid)] != "held":
             hold_reason = excluded[str(bid)]
         elif bid in holds:
             hold_reason = holds_reasons.get(bid)
@@ -1085,7 +1093,8 @@ def list_batches(manifest_dir=None):
         if not batch_id:
             continue
         ids = data.get("ids", [])
-        held_count = sum(1 for i in ids if i in held_ids(path))
+        held_set = held_ids(path)
+        held_count = sum(1 for i in ids if i in held_set)
         batches.append(
             {
                 "batch_id": batch_id,
