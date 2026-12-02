@@ -772,8 +772,7 @@ def batch_rows(manifest_path, targets=None, ctx=None):
             target = _planned_target(book) if book is not None else ""
         else:
             target = targets.get(bid, "")
-        scan_path = book.scan_folder.path if (book is not None and book.scan_folder) else ""
-        folder, filename = _target_parts(target, scan_path)
+        folder, filename = _target_parts(target, book)
         cover_uri = _cover_data_uri(cover_path)
 
         held = bid in held_set
