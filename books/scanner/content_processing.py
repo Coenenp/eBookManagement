@@ -108,6 +108,7 @@ def process_files_by_content_type(
     opf_files: List[str],
     rescan: bool = False,
     enable_external_apis: bool = True,
+    opf_index=None,
 ):
     """
     Process files using content-type specific logic
@@ -124,7 +125,7 @@ def process_files_by_content_type(
     else:
         # For ebooks, process individually (existing behavior)
         for file_path in file_paths:
-            _process_individual_ebook(file_path, scan_folder, cover_files, opf_files, rescan, enable_external_apis=enable_external_apis, ebook_files=file_paths)
+            _process_individual_ebook(file_path, scan_folder, cover_files, opf_files, rescan, enable_external_apis=enable_external_apis, ebook_files=file_paths, opf_index=opf_index)
 
 
 def _process_comic_files(
@@ -448,13 +449,14 @@ def _process_individual_ebook(
     enable_external_apis: bool = True,
     ai_recognizer=None,
     ebook_files: List[str] = None,
+    opf_index=None,
 ):
     """Process individual ebook file (existing behavior for ebooks)"""
     # Import the original processing function
     from books.scanner.folder import _process_book
 
     # Use the existing book processing logic for ebooks
-    _process_book(file_path, scan_folder, cover_files, opf_files, rescan, enable_external_apis=enable_external_apis, ai_recognizer=ai_recognizer, ebook_files=ebook_files)
+    _process_book(file_path, scan_folder, cover_files, opf_files, rescan, enable_external_apis=enable_external_apis, ai_recognizer=ai_recognizer, ebook_files=ebook_files, opf_index=opf_index)
 
 
 def detect_content_type_from_files(file_paths: List[str]) -> str:
@@ -497,6 +499,7 @@ def process_files_by_type(
     rescan: bool = False,
     enable_external_apis: bool = True,
     ai_recognizer=None,
+    opf_index=None,
 ):
     """
     Content-type specific file processing that routes to appropriate processors
@@ -513,6 +516,7 @@ def process_files_by_type(
             opf_files,
             rescan,
             enable_external_apis=enable_external_apis,
+            opf_index=opf_index,
         )
     else:
         # Auto-detect or fall back to individual processing
@@ -527,7 +531,7 @@ def process_files_by_type(
         else:
             # Process as individual ebooks
             for file_path in file_paths:
-                _process_individual_ebook(file_path, scan_folder, cover_files, opf_files, rescan, enable_external_apis=enable_external_apis, ai_recognizer=ai_recognizer, ebook_files=file_paths)
+                _process_individual_ebook(file_path, scan_folder, cover_files, opf_files, rescan, enable_external_apis=enable_external_apis, ai_recognizer=ai_recognizer, ebook_files=file_paths, opf_index=opf_index)
 
 
 def _query_audiobook_external_metadata(book):
