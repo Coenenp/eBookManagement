@@ -181,6 +181,19 @@ def move_base_dir(book):
     return Path(book.scan_folder.path)
 
 
+def move_location_text():
+    """The moves plan page's 'where files land' text.
+
+    ``Files are moved to: <root>`` when ``DESTINATION_ROOT`` is set, otherwise
+    ``Files are moved inside each scan folder``. The whole text comes from this
+    one function so the template never decides it.
+    """
+    root = getattr(settings, "DESTINATION_ROOT", None)
+    if root:
+        return f"Files are moved to: {root}"
+    return "Files are moved inside each scan folder"
+
+
 def _compute_target(book, folder_pattern, filename_pattern):
     folder_pattern, filename_pattern = _resolve_patterns(
         book, folder_pattern, filename_pattern

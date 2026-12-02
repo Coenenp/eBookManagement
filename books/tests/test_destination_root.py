@@ -12,15 +12,18 @@ import tempfile
 from pathlib import Path
 from unittest import mock
 
-from django.test import TestCase
+from django.test import TestCase, override_settings
 
-from books.models import FileMove, FinalMetadata
+from books.checks import check_destination_root
+from books.models import Book, FileMove, FinalMetadata
+from books.scanner.folder import _collect_files, scan_directory
 from books.services.common import _target_parts
 from books.services.moves import (
     _compute_target,
     _remove_empty_dirs,
     _revert_stop_folder,
     move_base_dir,
+    move_location_text,
     plan_moves,
     plan_rows,
     revert_moves,
@@ -306,3 +309,49 @@ class RevertStopFolderTests(DestinationRootMixin, TestCase):
             _remove_empty_dirs(deep, self.dest_root)
         self.assertFalse((self.dest_root / "a").exists())
         self.assertTrue(self.dest_root.exists())
+
+
+class ScannerDestinationRootTests(DestinationRootMixin, TestCase):
+    def test_collect_files_excludes_destination_root(self):
+        top = self.scan_dir / "top.pdf"
+        top.write_bytes(b"%PDF-1.4 fake")
+        organized = self.scan_dir / "organized"
+        hidden = organized / "hidden.pdf"
+        hidden.parent.mkdir(parents=True, exist_ok=True)
+        hidden.write_bytes(b"%PDF-1.4 fake")
+        with self.settings(DESTINATION_ROOT=str(organized)):
+            ebook_files, _, _ = _collect_files(str(self.scan_dir), {".pdf"}, {".jpg"})
+        self.assertIn(str(top), ebook_files)
+        self.assertNotIn(str(hidden), ebook_files)
+
+    def test_scan_directory_refuses_folder_inside_root(self):
+        inside = self.dest_root / "sub"
+        inside.mkdir(parents=True, exist_ok=True)
+        (inside / "book.pdf").write_bytes(b"%PDF-1.4 fake")
+        with self.settings(DESTINATION_ROOT=str(self.dest_root)):
+            with self.assertRaises(ValueError):
+                scan_directory(str(inside), self.scan_folder)
+        self.assertEqual(Book.objects.count(), 0)
+
+
+class SystemCheckTests(TestCase):
+    @override_settings(DESTINATION_ROOT="relative/path")
+    def test_check_requires_absolute_path(self):
+        errors = check_destination_root(None)
+        self.assertTrue(errors)
+        self.assertTrue(any("absolute" in e.msg for e in errors))
+
+    @override_settings(DESTINATION_ROOT="/root", ARCHIVE_ROOT="/root/archive")
+    def test_check_rejects_archive_overlap(self):
+        errors = check_destination_root(None)
+        self.assertTrue(errors)
+        self.assertTrue(any("archive" in e.msg for e in errors))
+
+
+class MoveLocationTextTests(TestCase):
+    @override_settings(DESTINATION_ROOT="/some/root")
+    def test_move_location_text_set(self):
+        self.assertEqual(move_location_text(), "Files are moved to: /some/root")
+
+    def test_move_location_text_unset(self):
+        self.assertEqual(move_location_text(), "Files are moved inside each scan folder")

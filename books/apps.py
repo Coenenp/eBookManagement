@@ -17,6 +17,12 @@ class BooksConfig(AppConfig):
 
         from django.conf import settings
 
+        from django.core.checks import register
+
+        from .checks import check_destination_root
+
+        register(check_destination_root)
+
         from books.scanner.bootstrap import ensure_data_sources
 
         # Only run bootstrap during production migrations, not tests
