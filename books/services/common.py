@@ -44,23 +44,27 @@ def _cover_data_uri(cover_path):
         return None
 
 
-def _target_parts(target, scan_path):
+def _target_parts(target, book=None):
     """Split a planned target into ``(folder, file name)``.
 
-    ``folder`` is the directory part without the scan-folder prefix (so it
-    starts with the language folder); ``file name`` is the base name.
+    ``folder`` is the directory part without the move root prefix (so it
+    starts with the language folder); the root is ``move_base_dir(book)`` — the
+    destination root when set, otherwise the book's scan folder. ``file name``
+    is the base name.
     """
     if not target:
         return "", ""
     t = Path(target)
     filename = t.name
     folder = str(t.parent)
-    if scan_path:
-        scan = str(Path(scan_path)).rstrip("/\\")
-        if folder == scan:
+    if book is not None:
+        from books.services.moves import move_base_dir
+
+        base = str(move_base_dir(book)).rstrip("/\\")
+        if folder == base:
             folder = ""
-        elif folder.startswith(scan + "/") or folder.startswith(scan + "\\"):
-            folder = folder[len(scan) + 1 :]
+        elif folder.startswith(base + "/") or folder.startswith(base + "\\"):
+            folder = folder[len(base) + 1 :]
     return folder, filename
 
 

@@ -12,6 +12,8 @@ from pathlib import Path
 
 import rarfile
 
+from django.conf import settings
+
 from books.models import (
     AUDIOBOOK_FORMATS,
     COMIC_FORMATS,
@@ -33,7 +35,7 @@ from books.scanner.parsing import parse_path_metadata
 from books.scanner.resolver import resolve_final_metadata
 from books.utils.author import attach_authors
 from books.utils.cover_cache import CoverCache
-from books.utils.safe_move.archive import ARCHIVE_FOLDER_NAME
+from books.utils.safe_move.archive import ARCHIVE_FOLDER_NAME, roots_overlap
 from books.utils.cover_extractor import (
     ArchiveCoverExtractor,
     CoverExtractionError,
@@ -189,6 +191,13 @@ def scan_directory(
     enable_external_apis=True,
     ai_recognizer=None,
 ):
+    # Refuse to scan a directory that overlaps the destination root in either
+    # direction, reported the same way the archive root refusal is reported
+    # (a raised ValueError, before anything is created).
+    destination_root = getattr(settings, "DESTINATION_ROOT", None)
+    if destination_root and roots_overlap(directory, destination_root):
+        raise ValueError(f"refusing to scan: directory overlaps the destination root: {directory}")
+
     if not scan_status:
         scan_status, _ = ScanStatus.objects.get_or_create(id=1)
 
@@ -436,10 +445,14 @@ def discover_books_in_folder(directory, ebook_extensions=None, cover_extensions=
 
 
 def _collect_files(directory, ebook_exts, cover_exts):
+    destination_root = getattr(settings, "DESTINATION_ROOT", None)
+    dest_resolved = Path(destination_root).resolve() if destination_root else None
     ebook_files, cover_files, opf_files = [], [], []
     for root, dirs, files in os.walk(directory):
-        # Never enumerate the archive mirror directory.
+        # Never enumerate the archive mirror directory or the destination root.
         dirs[:] = [d for d in dirs if d != ARCHIVE_FOLDER_NAME]
+        if dest_resolved is not None:
+            dirs[:] = [d for d in dirs if (Path(root) / d).resolve() != dest_resolved]
         for file in files:
             file_path = os.path.join(root, file)
             ext = Path(file).suffix.lower()

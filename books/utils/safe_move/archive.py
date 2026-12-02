@@ -13,6 +13,27 @@ from django.conf import settings
 ARCHIVE_FOLDER_NAME = "Archive [To Delete]"
 
 
+def roots_overlap(a, b):
+    """True when ``a`` equals or contains ``b``, or ``b`` contains ``a``.
+
+    Both paths are resolved first (following symlinks); a path that cannot be
+    resolved is treated as non-overlapping. Used by the destination-root guards
+    (planner refusals, scanner refusal and the system check).
+    """
+    try:
+        pa = Path(a).resolve()
+        pb = Path(b).resolve()
+    except (OSError, RuntimeError):
+        return False
+    for first, second in ((pa, pb), (pb, pa)):
+        try:
+            first.relative_to(second)
+            return True
+        except ValueError:
+            continue
+    return False
+
+
 def default_archive_root(scan_root):
     """Return the archive root for a scan root.
 

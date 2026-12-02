@@ -336,7 +336,7 @@ class MoveApprovedCommandTests(TestCase):
         target = Path(self.temp_dir) / "Approved" / "same.pdf"
         self.assertTrue(target.exists())
         self.assertIn("moved 1", out)
-        self.assertIn("target-exists", out)
+        self.assertIn("target-collision", out)
         self.assertEqual([p.exists() for p in (p1, p2)].count(True), 1)
 
 

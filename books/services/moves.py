@@ -10,13 +10,15 @@ import shutil
 import uuid
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
+from django.conf import settings
 from django.db.models import Case, Count, IntegerField, Max, Value, When
 
-from books.models import Book, FileMove
+from books.models import Book, FileMove, ScanFolder
 from books.services.common import canonical_uuid
 from books.utils.authors import author_file_as
 from books.utils.renaming_engine import RenamingEngine, is_renamable
 from books.utils.safe_move import NeedsReview, safe_move_book
+from books.utils.safe_move.archive import default_archive_root, roots_overlap
 from books.utils.safe_move.book import _cover_flag
 from books.utils.safe_move.recovery import _archive_matches, _archive_present, _revert_db
 from books.utils.safe_move.routine import _remove, _sha256
@@ -166,12 +168,38 @@ def _resolve_patterns(book, folder_pattern, filename_pattern):
     return folder_pattern, filename_pattern
 
 
+def move_base_dir(book):
+    """The move target's base directory for ``book``.
+
+    The resolved ``DESTINATION_ROOT`` when set; otherwise the book's scan
+    folder path. This is the single place that decides where organised books
+    land, so every other target/prefix computation reads it through here.
+    """
+    root = getattr(settings, "DESTINATION_ROOT", None)
+    if root:
+        return Path(root).resolve()
+    return Path(book.scan_folder.path)
+
+
+def move_location_text():
+    """The moves plan page's 'where files land' text.
+
+    ``Files are moved to: <root>`` when ``DESTINATION_ROOT`` is set, otherwise
+    ``Files are moved inside each scan folder``. The whole text comes from this
+    one function so the template never decides it.
+    """
+    root = getattr(settings, "DESTINATION_ROOT", None)
+    if root:
+        return f"Files are moved to: {root}"
+    return "Files are moved inside each scan folder"
+
+
 def _compute_target(book, folder_pattern, filename_pattern):
     folder_pattern, filename_pattern = _resolve_patterns(
         book, folder_pattern, filename_pattern
     )
     engine = RenamingEngine()
-    base_dir = Path(book.scan_folder.path)
+    base_dir = move_base_dir(book)
     folder = engine.process_template(folder_pattern, book) if folder_pattern else ""
     filename = engine.process_template(filename_pattern, book, filename=True)
     target = base_dir / folder / filename if folder else base_dir / filename
@@ -183,6 +211,89 @@ def _cover_flags(book):
     final_cover_path = book.finalmetadata.final_cover_path if book.finalmetadata else ""
     flag = _cover_flag(final_cover_path) if final_cover_path else "cover-missing"
     return [flag] if flag is not None else []
+
+
+def _is_inside(path, root):
+    """True when resolved ``path`` is ``root`` or a descendant of it."""
+    try:
+        Path(path).resolve().relative_to(Path(root).resolve())
+        return True
+    except (ValueError, OSError, RuntimeError):
+        return False
+
+
+def _destination_root_guards(entries, skipped):
+    """Apply destination-root refusals and the target-collision rule to a plan.
+
+    ``entries`` is the list of planned-entry dicts in plan order. Returns
+    ``(entries, skipped, whole_refused)`` where entries whose target violates a
+    destination root rule (or collides with an earlier target, comparing with
+    ``casefold``) have moved to ``skipped`` (``{"id", "reason"}``). The collision
+    rule always applies — the destination root set or unset — because two books
+    in one scan folder can collide today. ``whole_refused`` is True when an
+    overlapping root refused every entry (so ``total`` is zeroed rather than
+    only reduced by the refused entries).
+    """
+    root = getattr(settings, "DESTINATION_ROOT", None)
+    root_path = Path(root).resolve() if root else None
+    whole_refused = False
+
+    if root_path is not None:
+        # (c) A root that overlaps any active scan folder or the archive root
+        # (in either direction, or equal) refuses the whole plan.
+        active_paths = list(
+            ScanFolder.objects.filter(is_active=True).values_list("path", flat=True)
+        )
+        forbidden = list(active_paths)
+        configured_archive = getattr(settings, "ARCHIVE_ROOT", None)
+        if configured_archive:
+            forbidden.append(str(configured_archive))
+        for folder_path in active_paths:
+            forbidden.append(default_archive_root(folder_path))
+        if any(roots_overlap(root_path, f) for f in forbidden):
+            whole_refused = True
+            skipped = skipped + [
+                {"id": e["id"], "reason": "destination root overlaps a scan folder or the archive root"}
+                for e in entries
+            ]
+            return [], skipped, whole_refused
+
+        kept = []
+        for entry in entries:
+            target = entry.get("target")
+            if target is None:
+                kept.append(entry)
+                continue
+            # (b) The target must not land inside any active scan folder.
+            if any(_is_inside(target, sf) for sf in active_paths):
+                skipped.append({"id": entry["id"], "reason": "move target is inside an active scan folder"})
+                continue
+            # (a) The target (normalised, parent segments resolved) must lie
+            # inside the root.
+            if not _is_inside(target, root_path):
+                skipped.append({"id": entry["id"], "reason": "move target is outside the destination root"})
+                continue
+            kept.append(entry)
+        entries = kept
+
+    # (d) Target collision (casefold): the first entry with a target keeps it,
+    # every later entry with an equal target is skipped. A ``None`` target is
+    # ignored (never skipped as a collision).
+    final = []
+    seen = set()
+    for entry in entries:
+        target = entry.get("target")
+        if target is None:
+            final.append(entry)
+            continue
+        key = target.casefold()
+        if key in seen:
+            skipped.append({"id": entry["id"], "reason": "target-collision"})
+            continue
+        seen.add(key)
+        final.append(entry)
+
+    return final, skipped, whole_refused
 
 
 def plan_moves(
@@ -259,9 +370,15 @@ def plan_moves(
             }
         )
 
+    before = len(entries)
+    entries, skipped, whole_refused = _destination_root_guards(entries, skipped)
+    removed = before - len(entries)
+
     result = {"planned": entries, "skipped": skipped}
     if count_total:
-        result["total"] = total
+        # A whole-plan refusal (an overlapping root) zeroes the total rather
+        # than only subtracting the entries that were in the page window.
+        result["total"] = 0 if whole_refused else total - removed
     return result
 
 
@@ -347,8 +464,7 @@ def plan_rows(plan, limit=MOVES_PAGE_LIMIT):
             sortname = engine._get_author_sortname() or ""
             last_name, first_name = _split_sortname(sortname)
         cover_path = (fm.final_cover_path if fm else None) or ""
-        scan_path = book.scan_folder.path if (book is not None and book.scan_folder) else ""
-        folder, filename = _target_parts(entry.get("target"), scan_path)
+        folder, filename = _target_parts(entry.get("target"), book)
         rows.append(
             {
                 "id": entry["id"],
@@ -668,6 +784,24 @@ def _source_changed(row):
     return bool(row.original_sha256) and _sha256(src) != row.original_sha256
 
 
+def _revert_stop_folder(row):
+    """The empty-dir cleanup stop folder for one journal row.
+
+    The destination root when ``DESTINATION_ROOT`` is set and the row's target
+    lies inside it; otherwise the book's scan folder. A legacy row moved before
+    the setting existed still sits inside the scan folder, so its cleanup stops
+    there.
+    """
+    if row.book is None or row.book.scan_folder is None:
+        return ""
+    base = move_base_dir(row.book)
+    try:
+        Path(row.target_path).parent.resolve().relative_to(Path(base).resolve())
+    except ValueError:
+        return row.book.scan_folder.path
+    return str(base)
+
+
 def revert_moves(batch_id=None, book_ids=None, execute=False):
     """Revert completed moves back to their archived originals.
 
@@ -809,10 +943,7 @@ def revert_moves(batch_id=None, book_ids=None, execute=False):
                 target_path=row.target_path,
                 archived_path=row.archived_path,
             ).update(state=S.ROLLED_BACK)
-            stop = ""
-            if row.book is not None and row.book.scan_folder is not None:
-                stop = row.book.scan_folder.path
-            cleanup.append((Path(row.target_path).parent, stop))
+            cleanup.append((Path(row.target_path).parent, _revert_stop_folder(row)))
             counts["restored"] += 1
         except Exception as exc:
             # Report this row and stop: already-reverted rows stay reverted and

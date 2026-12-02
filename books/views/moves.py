@@ -17,6 +17,7 @@ from django.views.generic import View
 from books.services.move_jobs import current_job, job_status, request_stop, start_move_job
 from books.services.moves import (
     MOVES_PAGE_LIMIT,
+    move_location_text,
     plan_moves,
     plan_rows,
     status_view_data,
@@ -39,6 +40,7 @@ class MovesPlanView(LoginRequiredMixin, View):
             "rows": data["rows"],
             "skipped": data["skipped"],
             "job": current_job(),
+            "move_location_text": move_location_text(),
         }
         return render(request, self.template_name, context)
 
