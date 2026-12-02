@@ -13,6 +13,7 @@ from pathlib import Path
 from unittest import mock
 
 from django.test import TestCase, override_settings
+from django.urls import reverse
 
 from books.checks import check_destination_root
 from books.models import Book, FileMove, FinalMetadata
@@ -163,6 +164,16 @@ class PlannerRefusalTests(DestinationRootMixin, TestCase):
         plan = self._overlap_plan(self.dest_root, archive_root=self.dest_root)
         self.assertEqual(plan["planned"], [])
         self.assertTrue(all(s["reason"] == self.REASON for s in plan["skipped"]))
+
+    def test_root_overlap_total_is_zero_when_count_total(self):
+        for name in ("a.pdf", "b.pdf", "c.pdf"):
+            self._make_book(name)
+        with self.settings(DESTINATION_ROOT=str(self.scan_dir / "nested")):
+            plan = plan_moves(
+                count_total=True, limit=2,
+                folder_pattern="Approved", filename_pattern="${title}.${ext}",
+            )
+        self.assertEqual(plan["total"], 0)
 
 
 class CollisionRuleTests(DestinationRootMixin, TestCase):
@@ -355,3 +366,26 @@ class MoveLocationTextTests(TestCase):
 
     def test_move_location_text_unset(self):
         self.assertEqual(move_location_text(), "Files are moved inside each scan folder")
+
+
+class MovesPlanLocationTextTests(DestinationRootMixin, TestCase):
+    def setUp(self):
+        super().setUp()
+        from django.contrib.auth import get_user_model
+
+        User = get_user_model()
+        self.user = User.objects.create_user("planuser", "p@example.com", "pw")
+        self.client.force_login(self.user)
+        jobs_dir = Path(self.temp_dir) / "move_jobs"
+        self._jobs = self.settings(MOVE_JOBS_DIR=str(jobs_dir))
+        self._jobs.enable()
+        self.addCleanup(self._jobs.disable)
+
+    def test_plan_page_shows_move_location_text(self):
+        resp = self.client.get(reverse("books:moves_plan"))
+        self.assertEqual(resp.status_code, 200)
+        self.assertContains(resp, "Files are moved inside each scan folder")
+        with override_settings(DESTINATION_ROOT="/some/root"):
+            resp = self.client.get(reverse("books:moves_plan"))
+            self.assertEqual(resp.status_code, 200)
+            self.assertContains(resp, "Files are moved to: /some/root")

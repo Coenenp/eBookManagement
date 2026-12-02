@@ -226,14 +226,17 @@ def _destination_root_guards(entries, skipped):
     """Apply destination-root refusals and the target-collision rule to a plan.
 
     ``entries`` is the list of planned-entry dicts in plan order. Returns
-    ``(entries, skipped)`` where entries whose target violates a destination
-    root rule (or collides with an earlier target, comparing with ``casefold``)
-    have moved to ``skipped`` (``{"id", "reason"}``). The collision rule always
-    applies — the destination root set or unset — because two books in one scan
-    folder can collide today.
+    ``(entries, skipped, whole_refused)`` where entries whose target violates a
+    destination root rule (or collides with an earlier target, comparing with
+    ``casefold``) have moved to ``skipped`` (``{"id", "reason"}``). The collision
+    rule always applies — the destination root set or unset — because two books
+    in one scan folder can collide today. ``whole_refused`` is True when an
+    overlapping root refused every entry (so ``total`` is zeroed rather than
+    only reduced by the refused entries).
     """
     root = getattr(settings, "DESTINATION_ROOT", None)
     root_path = Path(root).resolve() if root else None
+    whole_refused = False
 
     if root_path is not None:
         # (c) A root that overlaps any active scan folder or the archive root
@@ -248,11 +251,12 @@ def _destination_root_guards(entries, skipped):
         for folder_path in active_paths:
             forbidden.append(default_archive_root(folder_path))
         if any(roots_overlap(root_path, f) for f in forbidden):
+            whole_refused = True
             skipped = skipped + [
                 {"id": e["id"], "reason": "destination root overlaps a scan folder or the archive root"}
                 for e in entries
             ]
-            return [], skipped
+            return [], skipped, whole_refused
 
         kept = []
         for entry in entries:
@@ -289,7 +293,7 @@ def _destination_root_guards(entries, skipped):
         seen.add(key)
         final.append(entry)
 
-    return final, skipped
+    return final, skipped, whole_refused
 
 
 def plan_moves(
@@ -367,12 +371,14 @@ def plan_moves(
         )
 
     before = len(entries)
-    entries, skipped = _destination_root_guards(entries, skipped)
+    entries, skipped, whole_refused = _destination_root_guards(entries, skipped)
     removed = before - len(entries)
 
     result = {"planned": entries, "skipped": skipped}
     if count_total:
-        result["total"] = total - removed
+        # A whole-plan refusal (an overlapping root) zeroes the total rather
+        # than only subtracting the entries that were in the page window.
+        result["total"] = 0 if whole_refused else total - removed
     return result
 
 

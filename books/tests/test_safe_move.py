@@ -132,6 +132,13 @@ class ArchiveHelperTests(SimpleTestCase):
         with self.assertRaises(ValueError):
             archive_destination(str(src), str(self.scan_root), "label", str(inside))
 
+    def test_accepts_archive_root_parent_of_scan_root(self):
+        src = self.scan_root / "book.epub"
+        src.write_bytes(b"x")
+        parent = self.scan_root.parent
+        dest = archive_destination(str(src), str(self.scan_root), "label", str(parent))
+        self.assertEqual(Path(dest), parent / "label" / "book.epub")
+
     def test_collision_suffix_timestamp(self):
         src = self.scan_root / "book.epub"
         src.write_bytes(b"x")
