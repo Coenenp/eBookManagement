@@ -278,7 +278,14 @@ def start_book_rescan(request):
             # Full folder rescan with cleanup of removed books - run in background thread
             thread = threading.Thread(
                 target=background_scan_folder,
-                args=(job_id, folder.path, folder.language, enable_external_apis, folder.content_type, folder.name, True, None),  # rescan=True  # resume_from=None
+                kwargs={
+                    "job_id": job_id,
+                    "folder_path": folder.path,
+                    "language": folder.language,
+                    "enable_external_apis": enable_external_apis,
+                    "content_type": folder.content_type,
+                    "resume": True,
+                },
                 daemon=True,
             )
             thread.start()
