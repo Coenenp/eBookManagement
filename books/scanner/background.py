@@ -9,12 +9,14 @@ This module provides background job processing for long-running scanning operati
 """
 
 import logging
+import os
 import time
 from typing import Dict, List, Optional
 
 from django.core.cache import cache
+from django.core.exceptions import ObjectDoesNotExist
 
-from books.models import Book, ScanFolder, ScanSession
+from books.models import Book, FileMove, ScanFolder, ScanSession
 from books.scanner import folder as folder_scanner
 from books.scanner.intelligent import IntelligentAPIScanner
 
@@ -533,12 +535,30 @@ class BackgroundScanner:
 
             processed_count = 0
             error_count = 0
+            missing_moved = 0
 
             for i, book_id in enumerate(book_ids):
                 try:
                     current_progress = int((i / total_books) * 90)  # 0-90% for processing
 
                     book = Book.objects.get(id=book_id)
+
+                    # A moved book (a completed FileMove row in pending_deletion
+                    # or purged) whose destination file is gone has nothing to
+                    # re-extract; re-running extraction would flag a valid moved
+                    # book as corrupted. Report it instead of touching it (rule 6).
+                    is_moved = FileMove.objects.filter(
+                        book=book,
+                        state__in=[FileMove.State.PENDING_DELETION, FileMove.State.PURGED],
+                    ).exists()
+                    book_path = book.primary_file.file_path if book.primary_file else ""
+                    if is_moved and (not book_path or not os.path.exists(book_path)):
+                        logger.warning(
+                            f"[BACKGROUND RESCAN] moved book file missing: book {book.id}, path {book_path}"
+                        )
+                        missing_moved += 1
+                        continue
+
                     self.progress.update(
                         current_progress,
                         100,
@@ -557,9 +577,20 @@ class BackgroundScanner:
                     except Exception as isbn_error:
                         logger.warning(f"[BACKGROUND RESCAN] Content ISBN failed for {book.id}: {isbn_error}")
 
+                    # An approved book's final metadata is human-reviewed and must
+                    # never be overwritten by a rescan: skip the external query and
+                    # final resolution entirely (rules 1, 2 and 4). Internal and
+                    # ISBN extraction above still run.
+                    try:
+                        is_approved = book.finalmetadata.is_reviewed
+                    except ObjectDoesNotExist:
+                        is_approved = False
+
                     # Re-query external APIs
-                    if enable_external_apis:
+                    if enable_external_apis and not is_approved:
                         folder_scanner.query_external_metadata(book)
+                    elif enable_external_apis and is_approved:
+                        logger.info(f"[BACKGROUND RESCAN] Skipping external query for approved book {book.id}")
 
                     processed_count += 1
 
@@ -599,6 +630,7 @@ class BackgroundScanner:
                 "success": True,
                 "books_processed": processed_count,
                 "errors": error_count,
+                "missing_moved": missing_moved,
                 "message": success_message,
             }
 

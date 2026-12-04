@@ -82,12 +82,12 @@ class RescanFormViewTest(TestCase):
         )
 
         self.assertEqual(response.status_code, 302)
-        target, args = self._thread_call(mock_thread)
-        self.assertIs(target, mock_scan_folder)
-        _, path, language, deep, content_type, name, rescan, resume = args
-        self.assertEqual(path, self.folder.path)
-        self.assertIs(deep, True)
-        self.assertIs(rescan, True)
+        call = mock_thread.call_args.kwargs
+        self.assertIs(call["target"], mock_scan_folder)
+        thread_kwargs = call["kwargs"]
+        self.assertEqual(thread_kwargs["folder_path"], self.folder.path)
+        self.assertIs(thread_kwargs["enable_external_apis"], True)
+        self.assertIs(thread_kwargs["resume"], True)
 
     def test_folder_without_deep_scan(
         self, mock_rescan, mock_scan_folder, mock_add, mock_active, mock_queue, mock_thread
@@ -97,11 +97,12 @@ class RescanFormViewTest(TestCase):
         response = self._post(rescan_type="folder", folder_id=str(self.folder.id))
 
         self.assertEqual(response.status_code, 302)
-        target, args = self._thread_call(mock_thread)
-        self.assertIs(target, mock_scan_folder)
-        _, path, language, deep, content_type, name, rescan, resume = args
-        self.assertEqual(path, self.folder.path)
-        self.assertIs(deep, False)
+        call = mock_thread.call_args.kwargs
+        self.assertIs(call["target"], mock_scan_folder)
+        thread_kwargs = call["kwargs"]
+        self.assertEqual(thread_kwargs["folder_path"], self.folder.path)
+        self.assertIs(thread_kwargs["enable_external_apis"], False)
+        self.assertIs(thread_kwargs["resume"], True)
 
     # --- specific IDs ---------------------------------------------------------
 
